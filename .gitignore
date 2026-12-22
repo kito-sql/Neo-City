@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+
+# Generated data & report artifacts (reproducible via scripts/bootstrap.py)
+data/raw/
+data/reports/
+*.log
+
+# Docker / OS / IDE
+pgdata/
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Local AI / CLI tool state
+.agents/
+.freebuff/
