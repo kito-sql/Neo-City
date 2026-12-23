@@ -1,238 +1,282 @@
-"""Neo-Sousse 2030 — Executive Smart City Analytics Dashboard (Overview)."""
+"""Neo-Sousse 2030 — multipage Streamlit entrypoint (st.navigation)."""
 
 from __future__ import annotations
 
 import sys
+from datetime import datetime
 from pathlib import Path
 
-import pandas as pd
-import plotly.express as px
-import plotly.graph_objects as go
 import streamlit as st
 
-_DASH_DIR = str(Path(__file__).resolve().parent)
-if _DASH_DIR not in sys.path:
-    sys.path.insert(0, _DASH_DIR)
+_DASH_DIR = Path(__file__).resolve().parent
+if str(_DASH_DIR) not in sys.path:
+    sys.path.insert(0, str(_DASH_DIR))
 
 import db_client as db  # noqa: E402
 import style  # noqa: E402
 
-st.set_page_config(
-    page_title="Neo-Sousse 2030 | Smart City Analytics",
-    page_icon="🌊",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+st.set_page_config(layout="wide", initial_sidebar_state="expanded")
+
+_LOGO_PATH = _DASH_DIR / "assets" / "logo.svg"
+_ICON_PATH = _DASH_DIR / "assets" / "logo_icon.svg"
+st.logo(str(_LOGO_PATH), size="large", icon_image=str(_ICON_PATH))
 
 style.inject_global_css()
 
+PAGE_META: dict[str, tuple[str, str, bool]] = {
+    # url_path -> (heading, subtitle, uses_global_filters)
+    "": (
+        "City overview",
+        "Air quality, sensor uptime, recent events, and fleet status across Sousse.",
+        True,
+    ),
+    "overview": (
+        "City overview",
+        "Air quality, sensor uptime, recent events, and fleet status across Sousse.",
+        True,
+    ),
+    "live-map": (
+        "Air quality map",
+        "Spatial pollutant distribution, hourly trends, and district rankings (Q1).",
+        True,
+    ),
+    "sensors": (
+        "Sensor network",
+        "Time-weighted SLA availability compared with point-in-time snapshots (Q2).",
+        True,
+    ),
+    "maintenance": (
+        "Maintenance and AI",
+        "Predictive savings, reliability metrics, and AI validation audit (Q4, I2, I3).",
+        True,
+    ),
+    "fleet": (
+        "Autonomous fleet",
+        "Corridor CO2 savings, vehicle positions, and route prioritization (Q5, I5).",
+        True,
+    ),
+    "citizens": (
+        "Citizens and mobility",
+        "Pseudonymized, consented eco-engagement and consultation trends (Q3).",
+        True,
+    ),
+    "analytics": (
+        "Analytics and ETL",
+        "Sustainability index (I6), lag correlation (I1), anomalies (I4), ETL, and SQL.",
+        True,
+    ),
+    "reports": (
+        "Reports and compliance",
+        "Data provenance, RBAC privilege audit, EN 13306 terms, and daily air reports.",
+        False,
+    ),
+}
+
+pages = {
+    "": [
+        st.Page(
+            str(_DASH_DIR / "app_pages" / "overview.py"),
+            title="Overview",
+            icon=":material/home:",
+            url_path="overview",
+            default=True,
+            help="City overview: core metrics, air quality map, trend chart, and status tables.",
+        ),
+        st.Page(
+            str(_DASH_DIR / "app_pages" / "live_map.py"),
+            title="Live map",
+            icon=":material/location_on:",
+            url_path="live-map",
+            help="Q1 spatial air quality map, hourly pollutant curves, and district ranking.",
+        ),
+        st.Page(
+            str(_DASH_DIR / "app_pages" / "sensors.py"),
+            title="Sensors",
+            icon=":material/sensors:",
+            url_path="sensors",
+            help="Q2 time-weighted SLA availability, breakdown, and status history.",
+        ),
+        st.Page(
+            str(_DASH_DIR / "app_pages" / "maintenance.py"),
+            title="Maintenance",
+            icon=":material/build:",
+            url_path="maintenance",
+            help="Q4 predictive savings, I2 reliability ROI, and I3 AI validation audit.",
+        ),
+        st.Page(
+            str(_DASH_DIR / "app_pages" / "fleet.py"),
+            title="Fleet",
+            icon=":material/directions_car:",
+            url_path="fleet",
+            help="Q5 corridor CO2 savings, live GPS positions, and I5 route prioritization.",
+        ),
+        st.Page(
+            str(_DASH_DIR / "app_pages" / "citizens.py"),
+            title="Citizens",
+            icon=":material/groups:",
+            url_path="citizens",
+            help="Q3 pseudonymized eco-citizens, mobility preferences, and consultations.",
+        ),
+        st.Page(
+            str(_DASH_DIR / "app_pages" / "analytics.py"),
+            title="Analytics",
+            icon=":material/bar_chart:",
+            url_path="analytics",
+            help="I6 index, I1 lag heatmap, I4 anomalies, ETL quarantine, and SQL explorer.",
+        ),
+    ],
+    "System": [
+        st.Page(
+            str(_DASH_DIR / "app_pages" / "reports.py"),
+            title="Reports",
+            icon=":material/description:",
+            url_path="reports",
+            help="Data provenance, Law 2004-63 RBAC audit, EN 13306 terms, and daily reports.",
+        ),
+    ],
+}
+
+current_page = st.navigation(pages, position="sidebar")
+
+# ---------------------------------------------------------------------------
+# Global DB guard (covers all 8 pages)
+# ---------------------------------------------------------------------------
 try:
     identity = db.get_db_identity()
+    districts_df = db.get_districts()
+    min_ts, max_ts = db.get_reference_time_bounds()
 except Exception as exc:
-    st.error(f"Database connection failed: {exc}")
+    st.error(
+        f"Database connection failed: {exc}",
+        title="Unable to connect to Neo-Sousse database",
+        icon=":material/database:",
+    )
+    st.caption(
+        "Ensure Docker container `neosousse-db` is running and `DASHBOARD_DATABASE_URL` "
+        "is set in `.env`."
+    )
     st.stop()
 
-style.render_sidebar_brand(identity.get("db_user"))
-filters = db.render_global_filters()
-style.render_sidebar_footer()
+all_district_names = districts_df["name"].tolist() if not districts_df.empty else []
+min_date = min_ts.date()
+max_date_bound = max(max_ts.date(), datetime.now(db.TUNIS_TZ).date())
 
-style.render_page_header(
-    "Neo-Sousse 2030 — Executive Overview",
-    "Unified civic analytics across air quality, sensor SLA uptime, predictive maintenance, "
-    "pseudonymized citizen engagement, and autonomous eco-mobility.",
-    meta=f"PostgreSQL 16 + TimescaleDB  ·  Window: {filters.window_label}  ·  Africa/Tunis",
-)
-prov_df = db.get_data_provenance_summary()
-style.render_provenance_strip(prov_df)
+if "ns_window_label" not in st.session_state:
+    st.session_state["ns_window_label"] = "Last 24 hours"
+elif st.session_state["ns_window_label"] not in db.WINDOW_OPTIONS:
+    st.session_state["ns_window_label"] = "Last 24 hours"
 
-# ---------------------------------------------------------------------------
-# KPI Summary
-# ---------------------------------------------------------------------------
-q1_df = db.get_q1_polluted_zones(filters.ref_ts, filters.window_hours)
-if not q1_df.empty and filters.district_ids:
-    q1_df = q1_df[q1_df["district_id"].isin(filters.district_ids)]
-
-q2_df = db.get_q2_sensor_availability(filters.start_ts, filters.ref_ts)
-if not q2_df.empty and filters.district_ids:
-    q2_df = q2_df[q2_df["district_id"].isin(filters.district_ids)]
-
-q4_df = db.get_q4_predictive_summary(filters.ref_ts)
-fleet_kpis_df = db.get_fleet_kpis()
-i6_df = db.get_i6_sustainability_index(filters.district_ids)
-
-avg_aqi = (
-    float(q1_df["avg_aqi"].dropna().mean())
-    if not q1_df.empty and q1_df["avg_aqi"].notna().any()
-    else None
-)
-aqi_label, aqi_tone = style.aqi_category(avg_aqi)
-
-sla_pct = (
-    float(q2_df["active_hours"].sum() / q2_df["total_monitored_hours"].sum() * 100.0)
-    if not q2_df.empty and q2_df["total_monitored_hours"].sum() > 0
-    else None
-)
-snap_pct = (
-    float(q2_df["snapshot_active_sensors"].sum() / q2_df["total_sensors"].sum() * 100.0)
-    if not q2_df.empty and q2_df["total_sensors"].sum() > 0
-    else None
-)
-
-pred_count = int(q4_df.iloc[0]["predictive_count"]) if not q4_df.empty else 0
-pred_savings = float(q4_df.iloc[0]["total_savings_tnd"]) if not q4_df.empty else 0.0
-pred_month = (
-    pd.Timestamp(q4_df.iloc[0]["month_start_tunis"]).strftime("%b %Y")
-    if not q4_df.empty and pd.notna(q4_df.iloc[0]["month_start_tunis"])
-    else "Current month"
-)
-
-fleet_co2 = (
-    float(fleet_kpis_df.iloc[0]["total_co2_saved_kg"])
-    if not fleet_kpis_df.empty and pd.notna(fleet_kpis_df.iloc[0]["total_co2_saved_kg"])
-    else 0.0
-)
-fleet_trips = (
-    int(fleet_kpis_df.iloc[0]["total_trips"])
-    if not fleet_kpis_df.empty and pd.notna(fleet_kpis_df.iloc[0]["total_trips"])
-    else 0
-)
-avg_sustain = (
-    float(i6_df["sustainability_index"].dropna().mean())
-    if not i6_df.empty and i6_df["sustainability_index"].notna().any()
-    else None
-)
-
-style.render_kpi_row(
-    [
-        {
-            "label": f"Avg AQI ({filters.window_label})",
-            "value": style.fmt_num(avg_aqi, 1),
-            "delta": aqi_label,
-            "delta_tone": aqi_tone,
-        },
-        {
-            "label": "Sensor SLA Availability",
-            "value": style.fmt_pct(sla_pct, 1),
-            "delta": (
-                f"vs {style.fmt_pct(snap_pct, 1)} snapshot"
-                if snap_pct is not None
-                else "Time-weighted uptime"
-            ),
-            "delta_tone": "good" if (sla_pct or 0) >= 85 else "warn",
-        },
-        {
-            "label": f"Predictive Maint. ({pred_month})",
-            "value": f"{pred_count} ops",
-            "delta": f"{style.fmt_tnd(pred_savings, 0)} avoided",
-            "delta_tone": "good" if pred_savings >= 0 else "warn",
-        },
-        {
-            "label": "Fleet CO2 Saved",
-            "value": style.fmt_num(fleet_co2, 1, " kg"),
-            "delta": f"{fleet_trips:,} trips vs thermal",
-            "delta_tone": "good",
-        },
-        {
-            "label": "Avg Sustainability Index",
-            "value": style.fmt_num(avg_sustain, 1, " / 100"),
-            "delta": f"{len(i6_df)} districts (I6)",
-            "delta_tone": "good" if (avg_sustain or 0) >= 50 else "warn",
-        },
-    ]
-)
-
-# ---------------------------------------------------------------------------
-# Primary Cross-Domain Trends (max 2 side-by-side charts)
-# ---------------------------------------------------------------------------
-style.render_section("Key Citywide Trends")
-col_l, col_r = st.columns(2)
-
-with col_l:
-    aq_series = db.get_air_quality_hourly_series(
-        filters.ref_ts, max(filters.window_hours, 24 * 7), "aqi", filters.district_ids
-    )
-    if aq_series.empty:
-        style.render_empty_state("No hourly AQI readings for the selected filters.")
-    else:
-        aq_series["local_time"] = pd.to_datetime(aq_series["bucket"]).dt.tz_convert(db.TUNIS_TZ)
-        fig_aq = px.line(
-            aq_series,
-            x="local_time",
-            y="avg_value",
-            color="district_name",
-            color_discrete_map=style.DISTRICT_COLORS,
-            labels={"local_time": "", "avg_value": "AQI", "district_name": "District"},
-        )
-        style.apply_plotly_theme(fig_aq, height=320, title="Hourly Air Quality Index (AQI)")
-        st.plotly_chart(fig_aq, width="stretch")
-
-with col_r:
-    fleet_trend = db.get_fleet_daily_co2_trend(
-        filters.ref_ts, max(filters.window_hours, 24 * 30), filters.district_ids
-    )
-    if fleet_trend.empty:
-        style.render_empty_state("No autonomous fleet trips in the selected window.")
-    else:
-        fig_fleet = go.Figure(
-            go.Bar(
-                x=fleet_trend["trip_date"],
-                y=fleet_trend["co2_saved_kg"],
-                marker_color=style.PALETTE["teal"],
-                name="CO2 Saved (kg)",
-            )
-        )
-        style.apply_plotly_theme(
-            fig_fleet,
-            height=320,
-            title="Daily Autonomous Fleet CO2 Saved (kg)",
-            yaxis_title="kg CO2",
-            show_legend=False,
-        )
-        st.plotly_chart(fig_fleet, width="stretch")
-
-# ---------------------------------------------------------------------------
-# Concise District Scorecard Table (joins Q1 + Q2 + I6)
-# ---------------------------------------------------------------------------
-style.render_section("District Scorecard (Air Quality, Sensor SLA & Sustainability)")
-if not i6_df.empty:
-    score = i6_df[
-        [
-            "sustainability_rank",
-            "district_name",
-            "is_metro_extension",
-            "sustainability_index",
-            "sla_availability_pct",
-            "predictive_share_pct",
-            "fleet_co2_saved_kg",
-            "citizen_co2_saved_kg",
-        ]
-    ].copy()
-    if not q1_df.empty:
-        q1_join = q1_df[["district_name", "avg_aqi", "avg_pm25"]].copy()
-        score = score.merge(q1_join, on="district_name", how="left")
-    if not q2_df.empty:
-        q2_join = q2_df[
-            ["district_name", "sla_availability_pct", "snapshot_availability_pct"]
-        ].rename(columns={"sla_availability_pct": "window_sla_pct"})
-        score = score.merge(q2_join, on="district_name", how="left")
-    st.dataframe(score, width="stretch", hide_index=True)
+if "ns_selected_districts" not in st.session_state:
+    st.session_state["ns_selected_districts"] = all_district_names
 else:
-    style.render_empty_state("District scorecard unavailable.")
+    valid_d = [n for n in st.session_state["ns_selected_districts"] if n in all_district_names]
+    st.session_state["ns_selected_districts"] = valid_d or all_district_names
+
+if "ns_ref_date" not in st.session_state:
+    st.session_state["ns_ref_date"] = max_ts.date()
+else:
+    cur_d = st.session_state["ns_ref_date"]
+    if cur_d < min_date:
+        st.session_state["ns_ref_date"] = min_date
+    elif cur_d > max_date_bound:
+        st.session_state["ns_ref_date"] = max_date_bound
+
+
+def _reset_filters() -> None:
+    st.session_state["ns_selected_districts"] = all_district_names
+    st.session_state["ns_ref_date"] = max_ts.date()
+    st.session_state["ns_window_label"] = "Last 24 hours"
+
+
+def _refresh_data() -> None:
+    db.clear_all_caches()
+
+
+heading_title, heading_sub, uses_filters = PAGE_META.get(
+    current_page.url_path, (current_page.title, "", True)
+)
 
 # ---------------------------------------------------------------------------
-# Quiet Navigation Links
+# Minimal header bar: show filters ONLY on pages that actually consume them
 # ---------------------------------------------------------------------------
-style.render_section("Modules")
-links = [
-    ("pages/1_Air_Quality_Map.py", "1. Air Quality Map (Q1)"),
-    ("pages/2_Sensors_Availability.py", "2. Sensors SLA (Q2)"),
-    ("pages/3_Maintenance_AI.py", "3. Maintenance & AI (Q4/I2/I3)"),
-    ("pages/4_Citizens_Mobility.py", "4. Citizens & Mobility (Q3)"),
-    ("pages/5_Autonomous_Vehicles.py", "5. Autonomous Fleet (Q5/I5)"),
-    ("pages/6_Sustainability_ETL_SQL.py", "6. Sustainability, ETL & SQL"),
-    ("pages/7_Compliance_Reports.py", "7. Provenance & Reports"),
-]
-link_cols = st.columns(4)
-for idx, (path, label) in enumerate(links):
-    with link_cols[idx % 4]:
-        st.page_link(path, label=label)
+if uses_filters:
+    hdr_left, hdr_right = st.columns([1.65, 1.0], vertical_alignment="center")
+    with hdr_left:
+        style.render_page_heading(heading_title, heading_sub)
+    with hdr_right:
+        with st.container(
+            horizontal=True, horizontal_alignment="right", vertical_alignment="center"
+        ):
+            window_label = st.selectbox(
+                "Time window",
+                options=list(db.WINDOW_OPTIONS.keys()),
+                key="ns_window_label",
+                label_visibility="collapsed",
+                bind="query-params",
+                width=152,
+            )
+            with st.popover(
+                "Filters",
+                icon=":material/tune:",
+                help="Filter districts, adjust reference date, or refresh cached queries.",
+            ):
+                st.multiselect(
+                    "Districts",
+                    options=all_district_names,
+                    key="ns_selected_districts",
+                    placeholder="All districts",
+                    help="Leave empty or select all to include every district.",
+                )
+                st.date_input(
+                    "Reference date (Africa/Tunis)",
+                    min_value=min_date,
+                    max_value=max_date_bound,
+                    key="ns_ref_date",
+                    help="Anchor date for rolling lookback windows.",
+                )
+                b1, b2 = st.columns(2)
+                with b1:
+                    st.button(
+                        "Refresh",
+                        icon=":material/refresh:",
+                        on_click=_refresh_data,
+                        width="stretch",
+                        key="btn_refresh_cache",
+                    )
+                with b2:
+                    st.button(
+                        "Reset",
+                        icon=":material/restart_alt:",
+                        on_click=_reset_filters,
+                        width="stretch",
+                        key="btn_reset_filters",
+                    )
+else:
+    style.render_page_heading(heading_title, heading_sub)
+    window_label = st.session_state["ns_window_label"]
+
+filters = db.resolve_global_filters(
+    selected_names=st.session_state.get("ns_selected_districts"),
+    ref_date=st.session_state.get("ns_ref_date"),
+    window_label=window_label,
+    districts_df=districts_df,
+    max_ts=max_ts,
+)
+
+if uses_filters and (
+    not filters.is_all_districts or st.session_state["ns_ref_date"] != max_ts.date()
+):
+    d_lbl = "All districts" if filters.is_all_districts else ", ".join(filters.district_names)
+    end_str = filters.ref_ts.astimezone(db.TUNIS_TZ).strftime("%Y-%m-%d %H:%M")
+    st.caption(f"Scope: {d_lbl}, ending {end_str} (Africa/Tunis)")
+
+prov_df = db.get_data_provenance_summary()
+st.session_state["ns_active_filters"] = filters
+st.session_state["ns_db_identity"] = identity
+st.session_state["ns_districts_df"] = districts_df
+st.session_state["ns_prov_df"] = prov_df
+st.session_state["ns_max_ts"] = max_ts
+
+style.render_sidebar_footer(identity.get("db_user"), max_ts.strftime("%Y-%m-%d %H:%M"))
+
+current_page.run()

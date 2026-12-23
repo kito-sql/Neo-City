@@ -1,0 +1,87 @@
+[client]
+toolbarMode = "minimal"
+showErrorDetails = "type"
+
+[theme]
+base = "light"
+primaryColor = "#0B7D67"
+backgroundColor = "#F5F7FA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+linkColor = "#0B7D67"
+borderColor = "#E2E8F0"
+codeBackgroundColor = "#F1F5F9"
+codeTextColor = "#1E293B"
+redColor = "#DC2626"
+orangeColor = "#D97706"
+yellowColor = "#D97706"
+greenColor = "#0B7D67"
+blueColor = "#2563EB"
+violetColor = "#475569"
+grayColor = "#526071"
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@600;700&display=swap"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap"
+baseFontSize = 14
+baseFontWeight = 400
+codeFontSize = "12.5px"
+headingFontSizes = ["26px", "20px", "16px", "15px", "14px", "12px"]
+headingFontWeights = [700, 600, 600, 600, 500, 500]
+metricValueFontSize = "1.65rem"
+metricValueFontWeight = 700
+baseRadius = "8px"
+buttonRadius = "6px"
+showWidgetBorder = true
+showSidebarBorder = false
+linkUnderline = false
+paddingTop = "1.1rem"
+paddingBottom = "2rem"
+chartCategoricalColors = [
+    "#0B7D67",
+    "#2563EB",
+    "#D97706",
+    "#DC2626",
+    "#475569",
+    "#0891B2",
+    "#64748B",
+    "#0F172A",
+]
+chartSequentialColors = [
+    "#ECFDF5",
+    "#D1FAE5",
+    "#A7F3D0",
+    "#6EE7B7",
+    "#34D399",
+    "#10B981",
+    "#0D9F78",
+    "#0B7D67",
+    "#065F46",
+    "#064E3B",
+]
+chartDivergingColors = [
+    "#1D4ED8",
+    "#3B82F6",
+    "#60A5FA",
+    "#93C5FD",
+    "#DBEAFE",
+    "#FEE2E2",
+    "#FCA5A5",
+    "#F87171",
+    "#EF4444",
+    "#B91C1C",
+]
+dataframeBorderColor = "#E2E8F0"
+dataframeHeaderBackgroundColor = "#F8FAFC"
+dataframeHeaderTextColor = "#334155"
+
+[theme.sidebar]
+backgroundColor = "#112232"
+secondaryBackgroundColor = "#1A3044"
+codeBackgroundColor = "#1A3044"
+codeTextColor = "#E2E8F0"
+textColor = "#E2E8F0"
+borderColor = "#1F364C"
+primaryColor = "#0B7D67"
+linkColor = "#5EEAD4"
+paddingTop = "0.75rem"
+paddingBottom = "1rem"

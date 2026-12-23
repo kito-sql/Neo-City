@@ -1,402 +1,828 @@
-"""Minimal, restrained civic-analytics theme and helpers for Neo-Sousse 2030.
+"""Restrained civic operations design system for Neo-Sousse 2030.
 
-Design principle: calm typography, flat hairline cards, generous whitespace,
-2-3 muted colors plus one restrained alert accent — no decorative clutter.
+Principles:
+- Dark slate-navy sidebar + crisp cool-gray canvas + flat hairline white cards.
+- Every visual element encodes data: no decorative icon bubbles, no arbitrary
+  progress bars on counts, no clipart silhouettes, no template chrome.
+- Consistent radii (10px cards, 6px inner controls, 999px status pills),
+  tabular numerals, visible focus rings, and @media (hover: hover) guards.
 """
 
 from __future__ import annotations
 
 import html
-import sys
-from pathlib import Path
+from datetime import datetime
 from typing import Any
 
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
-DASHBOARD_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = DASHBOARD_DIR.parent
-
-
-def ensure_dashboard_path() -> None:
-    """Ensure dashboard/ is importable when pages run directly or via AppTest."""
-    dash_str = str(DASHBOARD_DIR)
-    if dash_str not in sys.path:
-        sys.path.insert(0, dash_str)
-
-
-# Restrained palette: neutral slate + muted teal + 1 alert accent
 PALETTE = {
+    "sidebar": "#112232",
+    "sidebar_hover": "#1A3044",
+    "sidebar_border": "#1F364C",
+    "sidebar_muted": "#93AEC4",
+    "primary": "#0B7D67",
+    "teal": "#0D9488",
+    "teal_soft": "#E6F4F1",
+    "teal_text": "#065F46",
+    "blue": "#2563EB",
+    "blue_soft": "#EFF6FF",
+    "blue_text": "#1D4ED8",
+    "amber": "#D97706",
+    "amber_soft": "#FEF3C7",
+    "amber_text": "#92400E",
+    "red": "#DC2626",
+    "red_soft": "#FEE2E2",
+    "red_text": "#991B1B",
+    "slate": "#475569",
+    "slate_soft": "#F1F5F9",
+    "slate_text": "#334155",
     "ink": "#0F172A",
-    "slate": "#334155",
-    "muted": "#64748B",
+    "body": "#334155",
+    "muted": "#526071",
     "border": "#E2E8F0",
+    "canvas": "#F5F7FA",
     "surface": "#FFFFFF",
-    "canvas": "#F8FAFC",
-    "sidebar": "#F1F5F9",
-    "teal": "#0F766E",
-    "steel": "#3B6B8C",
-    "amber": "#B45309",
-    "alert": "#B91C1C",
-    "sage": "#3F6212",
 }
 
-# Muted, colorblind-friendly series palette
 SERIES_COLORS = [
-    "#0F766E",
-    "#3B6B8C",
-    "#64748B",
-    "#B45309",
-    "#B91C1C",
+    "#0B7D67",
+    "#2563EB",
+    "#D97706",
+    "#DC2626",
     "#475569",
-    "#0D9488",
-    "#94A3B8",
+    "#0891B2",
+    "#64748B",
+    "#0F172A",
 ]
 
 DISTRICT_COLORS = {
-    "Sousse Medina": "#3B6B8C",
-    "Sousse Jawhara": "#0F766E",
+    "Sousse Medina": "#2563EB",
+    "Sousse Jawhara": "#0B7D67",
     "Sousse Riadh": "#475569",
-    "Sousse Sidi Abdelhamid": "#B91C1C",
-    "Hammam Sousse": "#64748B",
-    "Akouda": "#B45309",
+    "Sousse Sidi Abdelhamid": "#DC2626",
+    "Hammam Sousse": "#0891B2",
+    "Akouda": "#D97706",
 }
 
-STATUS_COLORS = {
-    "active": "#0F766E",
-    "maintenance": "#B45309",
-    "out_of_service": "#B91C1C",
-    "in_service": "#0F766E",
-    "charging": "#3B6B8C",
+STATUS_MAP: dict[str, tuple[str, str, str, str]] = {
+    "active": ("Active", PALETTE["teal_soft"], PALETTE["teal_text"], PALETTE["teal"]),
+    "in_service": ("Active", PALETTE["teal_soft"], PALETTE["teal_text"], PALETTE["teal"]),
+    "validated": ("Validated", PALETTE["teal_soft"], PALETTE["teal_text"], PALETTE["teal"]),
+    "charging": ("Charging", PALETTE["blue_soft"], PALETTE["blue_text"], PALETTE["blue"]),
+    "maintenance": ("Maintenance", PALETTE["amber_soft"], PALETTE["amber_text"], PALETTE["amber"]),
+    "pending_validation": (
+        "Pending",
+        PALETTE["amber_soft"],
+        PALETTE["amber_text"],
+        PALETTE["amber"],
+    ),
+    "in_progress": ("In progress", PALETTE["blue_soft"], PALETTE["blue_text"], PALETTE["blue"]),
+    "planned": ("Planned", PALETTE["slate_soft"], PALETTE["slate_text"], PALETTE["slate"]),
+    "out_of_service": ("Offline", PALETTE["red_soft"], PALETTE["red_text"], PALETTE["red"]),
+    "rejected": ("Rejected", PALETTE["red_soft"], PALETTE["red_text"], PALETTE["red"]),
+    "retired": ("Retired", PALETTE["slate_soft"], PALETTE["slate_text"], PALETTE["slate"]),
+    "cancelled": ("Cancelled", PALETTE["slate_soft"], PALETTE["slate_text"], PALETTE["slate"]),
 }
 
-NATURE_COLORS = {
-    "predictive": "#0F766E",
-    "corrective": "#B45309",
-    "curative": "#B91C1C",
+STATUS_HEX = {
+    "active": PALETTE["primary"],
+    "in_service": PALETTE["primary"],
+    "charging": PALETTE["blue"],
+    "maintenance": PALETTE["amber"],
+    "out_of_service": PALETTE["red"],
+    "retired": "#94A3B8",
 }
 
 SOURCE_KIND_LABELS = {
     "real_api": "Real API",
     "modeled_cams": "Modeled (CAMS)",
-    "real_open_data": "Open Data",
-    "hybrid_proxy": "Hybrid Proxy",
-    "synthetic_private": "Synthetic (Private)",
+    "real_open_data": "Open data",
+    "hybrid_proxy": "Hybrid proxy",
+    "synthetic_private": "Synthetic (private)",
 }
 
 
-def rgb_tuple(hex_color: str, alpha: int = 190) -> list[int]:
+def rgb_tuple(hex_color: str, alpha: int = 215) -> list[int]:
     """Convert #RRGGBB hex string to [R, G, B, A] list for PyDeck."""
     h = hex_color.lstrip("#")
     if len(h) != 6:
-        return [15, 118, 110, alpha]
+        return [11, 125, 103, alpha]
     return [int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha]
 
 
 def inject_global_css() -> None:
-    """Apply flat, understated civic/academic CSS across all pages."""
-    st.markdown(
+    """Apply minimal, structured CSS complementing .streamlit/config.toml."""
+    st.html(
         f"""
         <style>
-        .stApp {{
-            background-color: {PALETTE["canvas"]};
-            color: {PALETTE["ink"]};
+        .stMainBlockContainer {{
+            max-width: 1400px;
+            padding-left: 1.75rem;
+            padding-right: 1.75rem;
         }}
-        .block-container {{
-            padding-top: 1.5rem;
-            padding-bottom: 2.5rem;
-            max-width: 1320px;
-        }}
-        /* Calm light sidebar with subtle right border */
+
+        /* Dark slate-navy sidebar */
         section[data-testid="stSidebar"] {{
             background-color: {PALETTE["sidebar"]};
-            border-right: 1px solid {PALETTE["border"]};
+            box-shadow: 1px 0 0 {PALETTE["sidebar_border"]};
         }}
-        section[data-testid="stSidebar"] a[data-testid="stSidebarNavLink"] {{
+        section[data-testid="stSidebar"] [data-testid="stSidebarHeader"] {{
+            padding: 1.15rem 1.1rem 0.65rem 1.1rem;
+        }}
+        section[data-testid="stSidebar"] [data-testid="stSidebarNavSeparator"] {{
+            border-color: {PALETTE["sidebar_border"]};
+            margin: 0.55rem 0.9rem;
+        }}
+        section[data-testid="stSidebar"] [data-testid="stSidebarNavLink"] {{
             border-radius: 6px;
-            margin: 1px 0;
+            margin: 2px 0.75rem;
+            padding: 0.5rem 0.85rem;
+            color: #CBD5E1;
+            font-size: 0.9rem;
+            font-weight: 500;
+            -webkit-tap-highlight-color: transparent;
         }}
-        section[data-testid="stSidebar"] a[data-testid="stSidebarNavLink"][aria-current="page"] {{
-            background-color: #E2E8F0;
+        @media (hover: hover) {{
+            section[data-testid="stSidebar"] [data-testid="stSidebarNavLink"]:hover {{
+                background-color: {PALETTE["sidebar_hover"]};
+                color: #FFFFFF;
+            }}
+        }}
+        section[data-testid="stSidebar"] [data-testid="stSidebarNavLink"][aria-current="page"] {{
+            background-color: {PALETTE["primary"]};
+            color: #FFFFFF;
             font-weight: 600;
         }}
-        /* Flat typographic header */
-        .ns-header {{
-            padding: 0 0 0.75rem 0;
-            margin-bottom: 0.75rem;
-            border-bottom: 1px solid {PALETTE["border"]};
+        section[data-testid="stSidebar"] [data-testid="stSidebarNavLink"] span {{
+            color: inherit;
         }}
-        .ns-header-title {{
+        section[data-testid="stSidebar"] [data-testid="stNavSectionHeader"] {{
+            color: {PALETTE["sidebar_muted"]};
+            font-size: 0.72rem;
+            font-weight: 600;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            padding-left: 1.1rem;
+        }}
+        section[data-testid="stSidebar"] [data-testid="stSidebarNavLink"]:focus-visible {{
+            outline: 2px solid #5EEAD4;
+            outline-offset: 1px;
+        }}
+
+        /* Page heading */
+        .ns-page-title {{
             font-size: 1.55rem;
             font-weight: 700;
             color: {PALETTE["ink"]};
-            margin: 0 0 0.2rem 0;
-            letter-spacing: -0.015em;
-        }}
-        .ns-header-subtitle {{
-            font-size: 0.9rem;
-            color: {PALETTE["muted"]};
+            letter-spacing: -0.02em;
+            line-height: 1.2;
             margin: 0;
+        }}
+        .ns-page-subtitle {{
+            font-size: 0.88rem;
+            color: {PALETTE["muted"]};
+            margin: 0.2rem 0 0 0;
             line-height: 1.45;
+            max-width: 72ch;
         }}
-        .ns-header-meta {{
-            font-size: 0.75rem;
-            color: {PALETTE["slate"]};
-            margin-top: 0.4rem;
+
+        /* Flat hairline cards (border for structure, subtle depth shadow) */
+        div[data-testid="stVerticalBlockBorderWrapper"] {{
+            background-color: {PALETTE["surface"]};
+            border: 1px solid {PALETTE["border"]};
+            border-radius: 10px;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
         }}
-        /* Single understated provenance strip */
-        .ns-provenance-strip {{
+
+        /* Scroll containment inside modal dialogs / popovers */
+        div[role="dialog"], div[data-baseweb="popover"] {{
+            overscroll-behavior: contain;
+        }}
+
+        /* Clean typographic KPI card (no decorative icons or arbitrary bars) */
+        .ns-kpi {{
             background: {PALETTE["surface"]};
             border: 1px solid {PALETTE["border"]};
-            border-left: 3px solid {PALETTE["teal"]};
-            color: {PALETTE["slate"]};
-            border-radius: 6px;
-            padding: 0.45rem 0.85rem;
-            font-size: 0.78rem;
-            margin-bottom: 1.1rem;
-            line-height: 1.4;
-        }}
-        /* Flat hairline KPI card */
-        .ns-kpi-card {{
-            background: {PALETTE["surface"]};
-            border: 1px solid {PALETTE["border"]};
-            border-radius: 8px;
-            padding: 0.85rem 1rem;
+            border-radius: 10px;
+            padding: 0.95rem 1.1rem;
+            box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+            min-height: 98px;
             height: 100%;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            gap: 0.35rem;
         }}
         .ns-kpi-label {{
-            font-size: 0.72rem;
-            font-weight: 600;
-            text-transform: uppercase;
-            letter-spacing: 0.04em;
+            font-size: 0.78rem;
+            font-weight: 500;
             color: {PALETTE["muted"]};
-            margin-bottom: 0.3rem;
+            line-height: 1.3;
         }}
         .ns-kpi-value {{
-            font-size: 1.45rem;
+            font-size: 1.58rem;
             font-weight: 700;
             color: {PALETTE["ink"]};
+            letter-spacing: -0.02em;
             line-height: 1.15;
-            margin-bottom: 0.2rem;
+            font-variant-numeric: tabular-nums;
         }}
-        .ns-kpi-delta {{
+        .ns-kpi-note {{
             font-size: 0.76rem;
+            font-weight: 500;
             color: {PALETTE["muted"]};
+            line-height: 1.3;
+            font-variant-numeric: tabular-nums;
         }}
-        .ns-kpi-delta.good {{ color: {PALETTE["teal"]}; }}
-        .ns-kpi-delta.warn {{ color: {PALETTE["amber"]}; }}
-        .ns-kpi-delta.bad {{ color: {PALETTE["alert"]}; }}
-        /* Section headers */
-        .ns-section {{
-            font-size: 1.0rem;
+        .ns-kpi-note.good {{ color: {PALETTE["primary"]}; }}
+        .ns-kpi-note.warn {{ color: {PALETTE["amber_text"]}; }}
+        .ns-kpi-note.bad {{ color: {PALETTE["red_text"]}; }}
+
+        /* Plain typographic card header */
+        .ns-card-hdr {{
+            display: flex;
+            align-items: baseline;
+            justify-content: space-between;
+            gap: 0.65rem;
+            margin-bottom: 0.5rem;
+        }}
+        .ns-card-title {{
+            font-size: 0.95rem;
             font-weight: 600;
             color: {PALETTE["ink"]};
-            margin: 1.35rem 0 0.5rem 0;
-            padding-bottom: 0.25rem;
-            border-bottom: 1px solid {PALETTE["border"]};
+            line-height: 1.3;
         }}
-        footer {{ visibility: hidden; }}
-        .stDeployButton {{ display: none; }}
+        .ns-card-meta {{
+            font-size: 0.76rem;
+            color: {PALETTE["muted"]};
+            white-space: nowrap;
+        }}
+
+        /* Map legend */
+        .ns-legend {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.9rem;
+            flex-wrap: wrap;
+            font-size: 0.76rem;
+            font-weight: 500;
+            color: {PALETTE["body"]};
+            margin-top: 0.4rem;
+        }}
+        .ns-legend-item {{
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+        }}
+        .ns-dot {{
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            display: inline-block;
+            flex-shrink: 0;
+        }}
+
+        /* Data-bearing sensor uptime bars (0–100% real SLA) */
+        .ns-prog-list {{
+            display: flex;
+            flex-direction: column;
+            gap: 0.82rem;
+            padding: 0.25rem 0 0.1rem 0;
+        }}
+        .ns-prog-row {{
+            display: grid;
+            grid-template-columns: 78px 1fr 40px;
+            align-items: center;
+            gap: 0.7rem;
+        }}
+        .ns-prog-name {{
+            font-size: 0.83rem;
+            font-weight: 500;
+            color: {PALETTE["body"]};
+            white-space: nowrap;
+        }}
+        .ns-prog-track {{
+            height: 7px;
+            width: 100%;
+            background: #EDF1F6;
+            border-radius: 999px;
+            overflow: hidden;
+        }}
+        .ns-prog-fill {{
+            height: 100%;
+            border-radius: 999px;
+        }}
+        .ns-prog-val {{
+            text-align: right;
+            font-size: 0.82rem;
+            font-weight: 600;
+            color: {PALETTE["ink"]};
+            font-variant-numeric: tabular-nums;
+        }}
+
+        /* Activity feed */
+        .ns-act-list {{
+            display: flex;
+            flex-direction: column;
+        }}
+        .ns-act-row {{
+            display: grid;
+            grid-template-columns: 10px 1fr auto;
+            gap: 0.6rem;
+            align-items: start;
+            padding: 0.56rem 0;
+            border-bottom: 1px solid #F1F5F9;
+        }}
+        .ns-act-row:last-child {{
+            border-bottom: none;
+            padding-bottom: 0.1rem;
+        }}
+        .ns-act-dot {{
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            margin-top: 0.38rem;
+        }}
+        .ns-act-title {{
+            font-size: 0.82rem;
+            font-weight: 600;
+            color: {PALETTE["ink"]};
+            line-height: 1.3;
+        }}
+        .ns-act-detail {{
+            font-size: 0.76rem;
+            color: {PALETTE["muted"]};
+            line-height: 1.3;
+            margin-top: 0.1rem;
+        }}
+        .ns-act-time {{
+            font-size: 0.74rem;
+            color: {PALETTE["muted"]};
+            white-space: nowrap;
+            font-variant-numeric: tabular-nums;
+        }}
+
+        /* Fleet snapshot table */
+        .ns-tbl {{
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.82rem;
+        }}
+        .ns-tbl th {{
+            text-align: left;
+            font-size: 0.73rem;
+            font-weight: 600;
+            color: {PALETTE["muted"]};
+            padding: 0.44rem 0.45rem;
+            border-bottom: 1px solid {PALETTE["border"]};
+            background: #F8FAFC;
+        }}
+        .ns-tbl td {{
+            padding: 0.56rem 0.45rem;
+            border-bottom: 1px solid #F1F5F9;
+            color: {PALETTE["body"]};
+            vertical-align: middle;
+            white-space: nowrap;
+            font-variant-numeric: tabular-nums;
+        }}
+        .ns-tbl tr:last-child td {{
+            border-bottom: none;
+        }}
+        .ns-plate {{
+            font-weight: 600;
+            color: {PALETTE["ink"]};
+        }}
+        .ns-pill {{
+            display: inline-block;
+            padding: 0.15rem 0.52rem;
+            border-radius: 999px;
+            font-size: 0.72rem;
+            font-weight: 600;
+            line-height: 1.25;
+            white-space: nowrap;
+        }}
+
+        /* Utilitarian sidebar footer */
+        .ns-side-footer {{
+            margin-top: 0.9rem;
+            padding: 0.75rem 0.55rem 0.25rem 0.55rem;
+            font-size: 0.72rem;
+            color: {PALETTE["sidebar_muted"]};
+            line-height: 1.55;
+        }}
+        .ns-side-footer strong {{
+            color: #CBD5E1;
+            font-weight: 600;
+        }}
+
+        /* Quiet provenance line */
+        .ns-prov-caption {{
+            font-size: 0.75rem;
+            color: {PALETTE["muted"]};
+            margin-top: 0.6rem;
+            line-height: 1.45;
+        }}
+
+        /* Table radius matching outer card hierarchy */
         div[data-testid="stDataFrame"] {{
-            border-radius: 8px;
-            border: 1px solid {PALETTE["border"]};
+            border-radius: 6px;
             overflow: hidden;
         }}
         </style>
-        """,
-        unsafe_allow_html=True,
+        """
     )
 
 
-def render_page_header(
-    title: str,
-    subtitle: str,
-    meta: str | None = None,
-) -> None:
-    """Render a clean, typographic page header without decorative banners or badges."""
-    meta_html = f'<div class="ns-header-meta">{html.escape(meta)}</div>' if meta else ""
-    st.markdown(
+def render_sidebar_footer(db_user: str | None = None, anchor_label: str = "") -> None:
+    """Render concise operational metadata at the bottom of the sidebar."""
+    role = html.escape(db_user) if db_user else "role_dashboard"
+    anchor = f"<br/>Anchor: {html.escape(anchor_label)} UTC+1" if anchor_label else ""
+    st.sidebar.html(
         f"""
-        <div class="ns-header">
-            <div class="ns-header-title">{html.escape(title)}</div>
-            <div class="ns-header-subtitle">{html.escape(subtitle)}</div>
+        <div class="ns-side-footer">
+            <strong>{role}</strong> (read-only){anchor}<br/>
+            Africa/Tunis &bull; Law 2004-63
+        </div>
+        """
+    )
+
+
+def render_page_heading(title: str, subtitle: str) -> None:
+    """Render clean heading and short subtitle with zero breadcrumb chrome."""
+    st.html(
+        f"""
+        <div>
+            <h1 class="ns-page-title">{html.escape(title)}</h1>
+            <p class="ns-page-subtitle">{html.escape(subtitle)}</p>
+        </div>
+        """
+    )
+
+
+def render_card_header(title: str, right_text: str | None = None) -> None:
+    """Render a plain, icon-free card header with optional right-aligned note."""
+    meta_html = f'<span class="ns-card-meta">{html.escape(right_text)}</span>' if right_text else ""
+    st.html(
+        f"""
+        <div class="ns-card-hdr">
+            <span class="ns-card-title">{html.escape(title)}</span>
             {meta_html}
         </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def render_provenance_strip(prov_df: pd.DataFrame | None = None) -> None:
-    """Render a single understated line summarizing live data provenance."""
-    if prov_df is not None and not prov_df.empty and "source_kind" in prov_df.columns:
-        parts = []
-        row_col = next(
-            (
-                c
-                for c in (
-                    "cumulative_rows_loaded",
-                    "rows_loaded",
-                    "total_rows",
-                )
-                if c in prov_df.columns
-            ),
-            None,
-        )
-        grouped = prov_df.groupby("source_kind", dropna=True)
-        for kind, sub in grouped:
-            label = SOURCE_KIND_LABELS.get(str(kind), str(kind))
-            if row_col is not None:
-                n_rows = int(pd.to_numeric(sub[row_col], errors="coerce").fillna(0).sum())
-                parts.append(
-                    f"<strong>{html.escape(label)}</strong> ({len(sub)} feed(s), {n_rows:,} rows)"
-                )
-            else:
-                parts.append(f"<strong>{html.escape(label)}</strong> ({len(sub)} feed(s))")
-        summary_html = " &middot; ".join(parts)
-        st.markdown(
-            f'<div class="ns-provenance-strip">Data Provenance: {summary_html} '
-            "&mdash; Read-only session (<code>role_dashboard</code>, no citizen PII).</div>",
-            unsafe_allow_html=True,
-        )
-    else:
-        st.markdown(
-            '<div class="ns-provenance-strip">'
-            "Data Provenance: Mixed public open data &amp; synthetic private datasets &mdash; "
-            "Read-only session (<code>role_dashboard</code>, no citizen PII). "
-            "See Compliance &amp; Reports for per-feed citations.</div>",
-            unsafe_allow_html=True,
-        )
-
-
-def render_section(title: str) -> None:
-    """Render a quiet section heading with hairline divider."""
-    st.markdown(f'<div class="ns-section">{html.escape(title)}</div>', unsafe_allow_html=True)
-
-
-def render_kpi_card(
-    label: str,
-    value: str,
-    delta: str | None = None,
-    delta_tone: str = "muted",
-) -> str:
-    """Return HTML markup for a flat hairline KPI card."""
-    cls = {
-        "good": "ns-kpi-delta good",
-        "warn": "ns-kpi-delta warn",
-        "bad": "ns-kpi-delta bad",
-    }.get(delta_tone, "ns-kpi-delta")
-    delta_html = f'<div class="{cls}">{html.escape(delta)}</div>' if delta else ""
-    return (
-        '<div class="ns-kpi-card">'
-        f'<div class="ns-kpi-label">{html.escape(label)}</div>'
-        f'<div class="ns-kpi-value">{html.escape(value)}</div>'
-        f"{delta_html}"
-        "</div>"
+        """
     )
 
 
 def render_kpi_row(cards: list[dict[str, Any]]) -> None:
-    """Render a horizontal row of flat KPI cards."""
+    """Render equal-height typographic KPI cards without decorative icons or fake bars."""
     if not cards:
         return
-    cols = st.columns(len(cards))
+    cols = st.columns(len(cards), gap="medium")
     for col, card in zip(cols, cards, strict=False):
+        label = html.escape(str(card.get("label", "")))
+        value = html.escape(str(card.get("value", "—")))
+        note = card.get("note") or card.get("delta")
+        tone = str(card.get("tone") or card.get("delta_tone") or "muted")
+        cls = f"ns-kpi-note {tone}" if tone in {"good", "warn", "bad"} else "ns-kpi-note"
+        note_html = f'<div class="{cls}">{html.escape(str(note))}</div>' if note else ""
         with col:
-            st.markdown(
-                render_kpi_card(
-                    label=str(card.get("label", "")),
-                    value=str(card.get("value", "—")),
-                    delta=card.get("delta"),
-                    delta_tone=str(card.get("delta_tone", "muted")),
-                ),
-                unsafe_allow_html=True,
+            st.html(
+                '<div class="ns-kpi">'
+                f'<div class="ns-kpi-label">{label}</div>'
+                f'<div class="ns-kpi-value">{value}</div>'
+                f"{note_html}"
+                "</div>"
             )
 
 
-def apply_plotly_theme(
-    fig: go.Figure,
-    height: int = 340,
-    title: str | None = None,
-    xaxis_title: str | None = None,
-    yaxis_title: str | None = None,
-    show_legend: bool = True,
-) -> go.Figure:
-    """Apply clean, publication-grade styling to Plotly figures."""
-    fig.update_layout(
-        height=height,
-        title=dict(text=title, font=dict(size=13, color=PALETTE["ink"])) if title else None,
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="#FFFFFF",
-        font=dict(family="Inter, Segoe UI, system-ui, sans-serif", size=12, color=PALETTE["slate"]),
-        margin=dict(l=12, r=12, t=42 if title else 22, b=16),
-        colorway=SERIES_COLORS,
-        showlegend=show_legend,
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="left",
-            x=0,
-            bgcolor="rgba(0,0,0,0)",
-            font=dict(size=11),
+def render_status_legend(items: list[tuple[str, str]]) -> None:
+    """Render compact map legend pairing dots with explicit status text."""
+    parts = [
+        f'<span class="ns-legend-item">'
+        f'<span class="ns-dot" style="background:{color};"></span>'
+        f"{html.escape(label)}</span>"
+        for label, color in items
+    ]
+    st.html(f'<div class="ns-legend">{"".join(parts)}</div>')
+
+
+def render_progress_rows(rows: list[dict[str, Any]]) -> None:
+    """Render real 0–100% SLA uptime bars with restrained semantic coloring."""
+    items_html = []
+    for row in rows:
+        pct = max(0.0, min(100.0, float(row.get("pct") or 0.0)))
+        if pct >= 95:
+            bar_color = PALETTE["primary"]
+        elif pct >= 85:
+            bar_color = PALETTE["blue"]
+        else:
+            bar_color = PALETTE["amber"]
+        label = html.escape(str(row.get("label", "")))
+        items_html.append(
+            '<div class="ns-prog-row">'
+            f'<span class="ns-prog-name">{label}</span>'
+            f'<div class="ns-prog-track"><div class="ns-prog-fill" '
+            f'style="width:{pct:.1f}%;background:{bar_color};"></div></div>'
+            f'<span class="ns-prog-val">{pct:.0f}%</span>'
+            "</div>"
         )
-        if show_legend
-        else None,
-        hoverlabel=dict(bgcolor=PALETTE["ink"], font_color="#FFFFFF", font_size=12),
+    st.html(f'<div class="ns-prog-list">{"".join(items_html)}</div>')
+
+
+def render_activity_feed(items: list[dict[str, str]]) -> None:
+    """Render concise operational events with status dot and relative timestamp."""
+    tone_hex = {
+        "good": PALETTE["primary"],
+        "warn": PALETTE["amber"],
+        "bad": PALETTE["red"],
+        "info": PALETTE["blue"],
+    }
+    rows_html = []
+    for item in items:
+        dot = tone_hex.get(item.get("tone", "info"), PALETTE["blue"])
+        rows_html.append(
+            '<div class="ns-act-row">'
+            f'<span class="ns-act-dot" style="background:{dot};"></span>'
+            "<div>"
+            f'<div class="ns-act-title">{html.escape(item.get("title", ""))}</div>'
+            f'<div class="ns-act-detail">{html.escape(item.get("detail", ""))}</div>'
+            "</div>"
+            f'<span class="ns-act-time">{html.escape(item.get("time_label", ""))}</span>'
+            "</div>"
+        )
+    st.html(f'<div class="ns-act-list">{"".join(rows_html)}</div>')
+
+
+def render_fleet_table(rows: list[dict[str, str]]) -> None:
+    """Render compact fleet snapshot table with semantic status pills."""
+    body_html = []
+    for row in rows:
+        raw_status = str(row.get("status", "planned"))
+        label, bg, fg, _dot = STATUS_MAP.get(
+            raw_status, (raw_status.replace("_", " ").title(), "#F1F5F9", "#334155", "#64748B")
+        )
+        body_html.append(
+            "<tr>"
+            f'<td class="ns-plate">{html.escape(str(row.get("vehicle", "")))}</td>'
+            f'<td><span class="ns-pill" style="background:{bg};color:{fg};">'
+            f"{html.escape(label)}</span></td>"
+            f"<td>{html.escape(str(row.get('route', '—')))}</td>"
+            "</tr>"
+        )
+    st.html(
+        '<table class="ns-tbl">'
+        "<thead><tr><th>Vehicle</th><th>Status</th><th>Latest corridor</th></tr></thead>"
+        f"<tbody>{''.join(body_html)}</tbody></table>"
     )
-    fig.update_xaxes(
-        title=xaxis_title,
-        showgrid=False,
-        linecolor=PALETTE["border"],
-        tickfont=dict(color=PALETTE["muted"], size=11),
-    )
-    fig.update_yaxes(
-        title=yaxis_title,
-        gridcolor="#F1F5F9",
-        zerolinecolor=PALETTE["border"],
-        tickfont=dict(color=PALETTE["muted"], size=11),
-    )
-    return fig
+
+
+def render_provenance_caption(prov_df: pd.DataFrame | None = None) -> None:
+    """Render quiet single-line source provenance footer."""
+    if prov_df is not None and not prov_df.empty and "source_kind" in prov_df.columns:
+        parts = []
+        row_col = "cumulative_rows_loaded" if "cumulative_rows_loaded" in prov_df.columns else None
+        for kind, sub in prov_df.groupby("source_kind", dropna=True):
+            label = SOURCE_KIND_LABELS.get(str(kind), str(kind))
+            if row_col:
+                n_rows = int(pd.to_numeric(sub[row_col], errors="coerce").fillna(0).sum())
+                parts.append(f"{label} ({n_rows:,})")
+            else:
+                parts.append(f"{label} ({len(sub)})")
+        text = ", ".join(parts)
+        st.html(
+            f'<div class="ns-prov-caption">Data sources: {html.escape(text)}. '
+            "Read-only session; pseudonymized citizen views only.</div>"
+        )
 
 
 def render_empty_state(message: str) -> None:
-    """Display a quiet empty-state message."""
-    st.info(message)
+    st.info(message, icon=":material/info:")
 
 
-def render_sidebar_brand(db_role: str | None = None) -> None:
-    """Render minimal sidebar title and active role line."""
-    role_line = (
-        f'<div style="font-size:0.72rem; color:#475569; margin-top:0.25rem;">'
-        f"Role: <code>{html.escape(db_role)}</code> (read-only)</div>"
-        if db_role
-        else ""
-    )
-    st.sidebar.markdown(
-        f"""
-        <div style="padding-bottom:0.65rem; border-bottom:1px solid #CBD5E1;
-                    margin-bottom:0.75rem;">
-            <div style="font-size:1.08rem; font-weight:700; color:#0F172A;">Neo-Sousse 2030</div>
-            <div style="font-size:0.74rem; color:#64748B;">
-                Smart City Analytics &bull; ENISo IA2
-            </div>
-            {role_line}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+# ---------------------------------------------------------------------------
+# Apache ECharts 6.1 helper builders
+# ---------------------------------------------------------------------------
 
 
-def render_sidebar_footer() -> None:
-    """Render subtle sidebar metadata footer."""
-    st.sidebar.markdown("---")
-    st.sidebar.caption("Timezone: `Africa/Tunis` (UTC+1)  \nPrivacy: Law No. 2004-63 / INPDP")
+def _base_grid(top: int = 30, bottom: int = 58, left: int = 14, right: int = 18) -> dict[str, Any]:
+    return {"top": top, "bottom": bottom, "left": left, "right": right, "containLabel": True}
+
+
+def echarts_line(
+    df: pd.DataFrame,
+    x_col: str,
+    y_cols: list[tuple[str, str, str]],
+    *,
+    y_unit: str = "",
+    area: bool = False,
+    smooth: bool = True,
+    y_min: float | None = None,
+    y_max: float | None = None,
+    mark_lines: list[tuple[float, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Build a clean ECharts line spec from a wide DataFrame."""
+    series: list[dict[str, Any]] = []
+    for idx, (col, label, color) in enumerate(y_cols):
+        item: dict[str, Any] = {
+            "name": label,
+            "type": "line",
+            "smooth": smooth,
+            "showSymbol": False,
+            "symbolSize": 5,
+            "lineStyle": {"width": 2, "color": color},
+            "itemStyle": {"color": color},
+            "encode": {"x": x_col, "y": col},
+        }
+        if area:
+            item["areaStyle"] = {"opacity": 0.06, "color": color}
+        if idx == 0 and mark_lines:
+            item["markLine"] = {
+                "symbol": "none",
+                "silent": True,
+                "label": {"position": "insideEndTop", "fontSize": 11},
+                "data": [
+                    {
+                        "yAxis": val,
+                        "name": lbl,
+                        "lineStyle": {"type": "dashed", "color": colr, "width": 1.3},
+                        "label": {"formatter": lbl},
+                    }
+                    for val, lbl, colr in mark_lines
+                ],
+            }
+        series.append(item)
+
+    y_axis: dict[str, Any] = {
+        "type": "value",
+        "name": y_unit,
+        "nameTextStyle": {"fontSize": 11, "color": PALETTE["muted"], "padding": [0, 0, 0, 4]},
+        "splitLine": {"lineStyle": {"color": "#EEF2F6"}},
+        "axisLabel": {"fontSize": 11, "color": PALETTE["muted"]},
+    }
+    if y_min is not None:
+        y_axis["min"] = y_min
+    if y_max is not None:
+        y_axis["max"] = y_max
+
+    return {
+        "tooltip": {"trigger": "axis"},
+        "legend": {
+            "bottom": 0,
+            "icon": "circle",
+            "itemWidth": 8,
+            "itemHeight": 8,
+            "itemGap": 14,
+            "textStyle": {"fontSize": 11.5, "color": PALETTE["body"]},
+        },
+        "grid": _base_grid(top=32, bottom=62, left=14, right=18),
+        "dataset": {"source": df},
+        "xAxis": {
+            "type": "category",
+            "boundaryGap": False,
+            "axisLine": {"lineStyle": {"color": PALETTE["border"]}},
+            "axisTick": {"show": False},
+            "axisLabel": {"fontSize": 11, "color": PALETTE["muted"], "margin": 10},
+        },
+        "yAxis": y_axis,
+        "series": series,
+    }
+
+
+def echarts_bar(
+    df: pd.DataFrame,
+    x_col: str,
+    y_series: list[tuple[str, str, str]],
+    *,
+    horizontal: bool = False,
+    stacked: bool = False,
+    y_name: str = "",
+    y_max: float | None = None,
+    show_legend: bool = True,
+    line_overlay: tuple[str, str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a clean ECharts bar, grouped, or stacked chart spec."""
+    series: list[dict[str, Any]] = []
+    for col, label, color in y_series:
+        s: dict[str, Any] = {
+            "name": label,
+            "type": "bar",
+            "barMaxWidth": 32,
+            "itemStyle": {"color": color, "borderRadius": 0 if stacked else [3, 3, 0, 0]},
+            "encode": {"x": col, "y": x_col} if horizontal else {"x": x_col, "y": col},
+        }
+        if horizontal and not stacked:
+            s["itemStyle"]["borderRadius"] = [0, 3, 3, 0]
+        if stacked:
+            s["stack"] = "total"
+            s["stackStrategy"] = "all"
+        series.append(s)
+
+    if line_overlay is not None and not horizontal:
+        l_col, l_label, l_color = line_overlay
+        series.append(
+            {
+                "name": l_label,
+                "type": "line",
+                "smooth": False,
+                "symbolSize": 5,
+                "lineStyle": {"width": 1.8, "type": "dashed", "color": l_color},
+                "itemStyle": {"color": l_color},
+                "encode": {"x": x_col, "y": l_col},
+            }
+        )
+
+    cat_axis = {
+        "type": "category",
+        "axisLine": {"lineStyle": {"color": PALETTE["border"]}},
+        "axisTick": {"show": False},
+        "axisLabel": {
+            "fontSize": 11,
+            "color": PALETTE["body"],
+            "interval": 0,
+            "width": 84,
+            "overflow": "break",
+        },
+    }
+    val_axis: dict[str, Any] = {
+        "type": "value",
+        "name": y_name,
+        "nameLocation": "middle" if horizontal else "end",
+        "nameGap": 26 if horizontal else 10,
+        "nameTextStyle": {"fontSize": 11, "color": PALETTE["muted"]},
+        "splitLine": {"lineStyle": {"color": "#EEF2F6"}},
+        "axisLabel": {"fontSize": 11, "color": PALETTE["muted"]},
+    }
+    if y_max is not None:
+        val_axis["max"] = y_max
+
+    bottom_pad = (66 if horizontal else 56) if show_legend else (40 if horizontal else 22)
+    spec: dict[str, Any] = {
+        "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
+        "grid": _base_grid(top=32, bottom=bottom_pad, left=14, right=22),
+        "dataset": {"source": df},
+        "xAxis": val_axis if horizontal else cat_axis,
+        "yAxis": cat_axis if horizontal else val_axis,
+        "series": series,
+    }
+    if show_legend:
+        spec["legend"] = {
+            "bottom": 0,
+            "icon": "circle",
+            "itemWidth": 8,
+            "itemHeight": 8,
+            "itemGap": 16,
+            "textStyle": {"fontSize": 11.5, "color": PALETTE["body"]},
+        }
+    return spec
+
+
+def echarts_heatmap(
+    x_labels: list[str],
+    y_labels: list[str],
+    triples: list[Any],
+    *,
+    vmin: float,
+    vmax: float,
+    colors: list[str],
+    unit_suffix: str = "",
+) -> dict[str, Any]:
+    """Build a clean ECharts heatmap spec."""
+    return {
+        "tooltip": {"position": "top", "formatter": f"{{c}}{unit_suffix}"},
+        "grid": {"top": 12, "bottom": 34, "left": 18, "right": 18, "containLabel": True},
+        "xAxis": {
+            "type": "category",
+            "data": x_labels,
+            "axisLine": {"show": False},
+            "axisTick": {"show": False},
+            "axisLabel": {"fontSize": 12, "color": PALETTE["body"]},
+        },
+        "yAxis": {
+            "type": "category",
+            "data": y_labels,
+            "axisLine": {"show": False},
+            "axisTick": {"show": False},
+            "axisLabel": {"fontSize": 12, "color": PALETTE["body"]},
+        },
+        "visualMap": {"min": vmin, "max": vmax, "show": False, "inRange": {"color": colors}},
+        "series": [
+            {
+                "type": "heatmap",
+                "data": triples,
+                "label": {"show": True, "fontSize": 12, "fontWeight": 600},
+                "itemStyle": {"borderColor": "#FFFFFF", "borderWidth": 2, "borderRadius": 5},
+            }
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
 
 
 def fmt_num(value: Any, decimals: int = 0, suffix: str = "") -> str:
-    """Format numeric values safely without raising on None/NaN."""
     if value is None:
         return "—"
     try:
@@ -411,23 +837,42 @@ def fmt_num(value: Any, decimals: int = 0, suffix: str = "") -> str:
 
 
 def fmt_pct(value: Any, decimals: int = 1) -> str:
-    """Format percentage value safely."""
     return fmt_num(value, decimals=decimals, suffix="%")
 
 
 def fmt_tnd(value: Any, decimals: int = 0) -> str:
-    """Format Tunisian Dinar currency value safely."""
     return fmt_num(value, decimals=decimals, suffix=" TND")
 
 
 def aqi_category(aqi: float | None) -> tuple[str, str]:
-    """Return concise AQI label and KPI tone."""
+    """Return AQI label and tone aligned with DB >=100 / >=150 warning/critical thresholds."""
     if aqi is None or aqi != aqi:
         return ("No data", "muted")
-    if aqi <= 50:
+    if aqi < 50:
         return ("Good", "good")
-    if aqi <= 100:
+    if aqi < 100:
         return ("Moderate", "warn")
-    if aqi <= 150:
-        return ("Unhealthy (Sensitive)", "warn")
-    return ("Alert", "bad")
+    if aqi < 150:
+        return ("Unhealthy", "warn")
+    return ("Critical", "bad")
+
+
+def relative_time_label(event_ts: Any, ref_ts: datetime) -> str:
+    """Format timestamp relative to the active reference anchor."""
+    if event_ts is None or pd.isna(event_ts):
+        return "—"
+    try:
+        ev = pd.Timestamp(event_ts)
+        if ev.tzinfo is None:
+            ev = ev.tz_localize("UTC")
+        ev_utc = ev.to_pydatetime().astimezone(pd.Timestamp(ref_ts).tzinfo or ev.tzinfo)
+        delta_s = max(0, int((ref_ts - ev_utc).total_seconds()))
+    except (TypeError, ValueError):
+        return "—"
+    if delta_s < 60:
+        return "just now"
+    if delta_s < 3600:
+        return f"{delta_s // 60}m ago"
+    if delta_s < 86400:
+        return f"{delta_s // 3600}h ago"
+    return f"{delta_s // 86400}d ago"

@@ -1,11 +1,12 @@
-"""Read-only PostgreSQL / TimescaleDB data-access layer for the Streamlit dashboard.
+"""Read-only PostgreSQL / TimescaleDB data-access layer for Neo-Sousse 2030 dashboard.
 
-Security / Privacy guarantees:
+Security and privacy guarantees:
 - Connects strictly via DASHBOARD_DATABASE_URL (role_dashboard / ns_dashboard).
-- Enforces default_transaction_read_only=on at session level (defense-in-depth).
-- Zero direct queries against smartcity.citizen PII columns (first_name, last_name,
-  address, phone, email). Citizens are read exclusively via pseudonymized views.
-- All user-supplied parameters are bound via psycopg parameterized queries (%s).
+- Never falls back to admin or superuser credentials.
+- Pins default_transaction_read_only=on and TimeZone=Africa/Tunis on pooled connections.
+- Never selects raw smartcity.citizen PII columns (reads pseudonymized views only).
+- Redacts citizen PII payloads defensively when reading ops.etl_reject summaries.
+- Binds all filter parameters via psycopg parameterized queries (%s).
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote_plus
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -24,6 +26,7 @@ import psycopg
 import streamlit as st
 from dotenv import load_dotenv
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env", override=False)
@@ -31,56 +34,89 @@ load_dotenv(PROJECT_ROOT / ".env", override=False)
 TUNIS_TZ = ZoneInfo(os.getenv("APP_TIMEZONE", "Africa/Tunis"))
 DATA_REPORTS_DIR = PROJECT_ROOT / os.getenv("DATA_REPORTS_DIR", "data/reports")
 
+WINDOW_OPTIONS: dict[str, int] = {
+    "Last 24 hours": 24,
+    "Last 7 days": 24 * 7,
+    "Last 30 days": 24 * 30,
+    "Last 90 days": 24 * 90,
+}
+
+PII_PAYLOAD_KEYS = ("first_name", "last_name", "email", "phone", "address")
+
 
 class DashboardConfigError(RuntimeError):
     """Raised when required read-only dashboard DB configuration is missing."""
 
 
+@dataclass(frozen=True)
+class GlobalFilters:
+    """Shared filters controlled from the top header bar across all pages."""
+
+    district_ids: tuple[int, ...]
+    district_names: tuple[str, ...]
+    ref_ts: datetime
+    window_hours: int
+    window_label: str
+    is_all_districts: bool
+
+    @property
+    def start_ts(self) -> datetime:
+        return self.ref_ts - timedelta(hours=self.window_hours)
+
+
 def get_dashboard_dsn() -> str:
-    """Return read-only DASHBOARD_DATABASE_URL or fail explicitly (never fallback to admin)."""
+    """Return read-only DASHBOARD_DATABASE_URL or fail closed (no admin fallback)."""
     dsn = os.getenv("DASHBOARD_DATABASE_URL", "").strip()
     if dsn:
         return dsn
     host = os.getenv("POSTGRES_HOST", "").strip()
     port = os.getenv("POSTGRES_PORT", "5433").strip()
-    db = os.getenv("POSTGRES_DB", "neosousse").strip()
-    user = os.getenv("NS_DASHBOARD_USER", "").strip()
-    password = os.getenv("NS_DASHBOARD_PASSWORD", "").strip()
+    db_name = quote_plus(os.getenv("POSTGRES_DB", "neosousse").strip())
+    user = quote_plus(os.getenv("NS_DASHBOARD_USER", "").strip())
+    password = quote_plus(os.getenv("NS_DASHBOARD_PASSWORD", "").strip())
     if host and user and password:
-        return f"postgresql://{user}:{password}@{host}:{port}/{db}"
+        return f"postgresql://{user}:{password}@{host}:{port}/{db_name}"
     raise DashboardConfigError(
         "DASHBOARD_DATABASE_URL is not configured. Copy .env.example to .env and ensure "
         "read-only role_dashboard credentials (ns_dashboard) are set."
     )
 
 
+@st.cache_resource(show_spinner=False)
+def _get_pool() -> ConnectionPool[psycopg.Connection[dict[str, Any]]]:
+    """Create a shared read-only psycopg connection pool pinned to Africa/Tunis."""
+    dsn = get_dashboard_dsn()
+    return ConnectionPool(
+        conninfo=dsn,
+        min_size=1,
+        max_size=6,
+        timeout=10.0,
+        open=True,
+        kwargs={
+            "row_factory": dict_row,
+            "options": "-c default_transaction_read_only=on -c TimeZone=Africa/Tunis",
+            "connect_timeout": 8,
+        },
+    )
+
+
 def _normalize_df(df: pd.DataFrame) -> pd.DataFrame:
-    """Convert Decimal objects to float for Plotly/PyDeck compatibility."""
+    """Convert Decimal object columns cleanly to float for ECharts/PyDeck."""
     if df.empty:
         return df
     for col in df.columns:
         if df[col].dtype == object:
             non_null = df[col].dropna()
-            if not non_null.empty and all(isinstance(v, Decimal) for v in non_null.head(20)):
+            if not non_null.empty and all(isinstance(v, Decimal) for v in non_null):
                 df[col] = df[col].apply(lambda x: float(x) if isinstance(x, Decimal) else x)
     return df
 
 
-def _open_readonly_conn() -> psycopg.Connection[dict[str, Any]]:
-    """Open a read-only psycopg connection pinned to Africa/Tunis display timezone."""
-    dsn = get_dashboard_dsn()
-    return psycopg.connect(
-        dsn,
-        row_factory=dict_row,
-        options="-c default_transaction_read_only=on -c TimeZone=Africa/Tunis",
-        connect_timeout=8,
-    )
-
-
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=60, max_entries=250, show_spinner=False)
 def query_df(sql: str, params: tuple[Any, ...] = ()) -> pd.DataFrame:
-    """Execute a read-only parameterized SELECT and return a normalized DataFrame."""
-    with _open_readonly_conn() as conn, conn.cursor() as cur:
+    """Execute a cached, read-only parameterized SELECT and return a DataFrame."""
+    pool = _get_pool()
+    with pool.connection() as conn, conn.cursor() as cur:
         cur.execute(sql, params or None)
         rows = cur.fetchall()
         if not rows:
@@ -89,7 +125,35 @@ def query_df(sql: str, params: tuple[Any, ...] = ()) -> pd.DataFrame:
         return _normalize_df(pd.DataFrame(rows))
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+def clear_all_caches() -> None:
+    """Invalidate cached query data so the user can manually pull fresh results."""
+    query_df.clear()
+
+
+def _district_filter_list(district_ids: tuple[int, ...]) -> list[int]:
+    return [int(d) for d in district_ids] if district_ids else [-1]
+
+
+def extract_polygon_rings(geojson_obj: Any) -> list[list[list[float]]]:
+    """Extract outer [lon, lat] rings from a GeoJSON Polygon or MultiPolygon."""
+    if not isinstance(geojson_obj, dict):
+        return []
+    gtype = geojson_obj.get("type")
+    coords = geojson_obj.get("coordinates", [])
+    if gtype == "Polygon" and coords:
+        return [coords[0]]
+    if gtype == "MultiPolygon" and coords:
+        return [poly[0] for poly in coords if poly]
+    if gtype == "Feature" and isinstance(geojson_obj.get("geometry"), dict):
+        return extract_polygon_rings(geojson_obj["geometry"])
+    return []
+
+
+# ---------------------------------------------------------------------------
+# Identity, Territory & Reference Time Bounds
+# ---------------------------------------------------------------------------
+
+
 def get_db_identity() -> dict[str, str]:
     """Return active database user, database name, and read-only session status."""
     df = query_df(
@@ -112,9 +176,8 @@ def get_db_identity() -> dict[str, str]:
     return {k: str(row[k]) for k in row.index}
 
 
-@st.cache_data(ttl=120, show_spinner=False)
 def get_districts() -> pd.DataFrame:
-    """Load the 6 Neo-Sousse districts including parsed boundary GeoJSON polygons."""
+    """Load the 6 Neo-Sousse districts including parsed boundary GeoJSON."""
     df = query_df(
         """
         SELECT
@@ -132,20 +195,18 @@ def get_districts() -> pd.DataFrame:
         """
     )
     if not df.empty and "boundary_geojson" in df.columns:
+        df = df.copy()
         df["boundary_geojson"] = df["boundary_geojson"].apply(
             lambda g: json.loads(g) if isinstance(g, str) else g
         )
     return df
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_reference_time_bounds() -> tuple[datetime, datetime]:
-    """Return min/max sensor reading timestamps to anchor filters cleanly."""
+    """Return min/max sensor reading timestamps to anchor date filters."""
     df = query_df(
         """
-        SELECT
-            MIN(ts) AS min_ts,
-            MAX(ts) AS max_ts
+        SELECT MIN(ts) AS min_ts, MAX(ts) AS max_ts
         FROM smartcity.sensor_reading
         """
     )
@@ -157,113 +218,302 @@ def get_reference_time_bounds() -> tuple[datetime, datetime]:
     return min_ts, max_ts
 
 
-@dataclass(frozen=True)
-class GlobalFilters:
-    """Shared sidebar filters applied across dashboard pages."""
-
-    district_ids: tuple[int, ...]
-    district_names: tuple[str, ...]
-    ref_ts: datetime
-    window_hours: int
-    window_label: str
-
-    @property
-    def start_ts(self) -> datetime:
-        return self.ref_ts - timedelta(hours=self.window_hours)
-
-
-WINDOW_OPTIONS: dict[str, int] = {
-    "Last 24 hours": 24,
-    "Last 7 days": 24 * 7,
-    "Last 30 days": 24 * 30,
-    "Last 90 days": 24 * 90,
-}
-
-
-def render_global_filters() -> GlobalFilters:
-    """Render persistent sidebar filters and return the active GlobalFilters object."""
-    districts_df = get_districts()
-    min_ts, max_ts = get_reference_time_bounds()
-
+def resolve_global_filters(
+    selected_names: list[str] | None,
+    ref_date: Any,
+    window_label: str,
+    districts_df: pd.DataFrame,
+    max_ts: datetime,
+) -> GlobalFilters:
+    """Build a normalized GlobalFilters object from top-bar widget values."""
     all_names = districts_df["name"].tolist() if not districts_df.empty else []
     name_to_id = (
         dict(zip(districts_df["name"].tolist(), districts_df["district_id"].tolist(), strict=False))
         if not districts_df.empty
         else {}
     )
+    chosen = [n for n in (selected_names or []) if n in all_names]
+    is_all = len(chosen) == 0 or len(chosen) == len(all_names)
+    effective_names = all_names if is_all else chosen
+    effective_ids = tuple(int(name_to_id[n]) for n in effective_names if n in name_to_id)
+    window_hours = WINDOW_OPTIONS.get(window_label, 24)
 
-    st.sidebar.markdown("### Global Filters")
-    if "ns_selected_districts" not in st.session_state:
-        st.session_state["ns_selected_districts"] = all_names
-    else:
-        valid = [n for n in st.session_state["ns_selected_districts"] if n in all_names]
-        st.session_state["ns_selected_districts"] = valid or all_names
-
-    selected_names = st.sidebar.multiselect(
-        "Districts",
-        options=all_names,
-        key="ns_selected_districts",
-        help="Filter metrics, maps, and charts by Neo-Sousse district.",
-    )
-    if not selected_names:
-        selected_names = all_names
-
-    if "ns_ref_date" not in st.session_state:
-        st.session_state["ns_ref_date"] = max_ts.date()
-    ref_date = st.sidebar.date_input(
-        "Reference date (Africa/Tunis)",
-        min_value=min_ts.date(),
-        max_value=max(max_ts.date(), datetime.now(TUNIS_TZ).date()),
-        key="ns_ref_date",
-        help="Anchor timestamp for rolling windows (Q1/Q2/Q4).",
-    )
-
-    if "ns_window_label" not in st.session_state:
-        st.session_state["ns_window_label"] = "Last 24 hours"
-    window_label = st.sidebar.selectbox(
-        "Analysis window",
-        options=list(WINDOW_OPTIONS.keys()),
-        key="ns_window_label",
-        help="Rolling lookback period ending at the reference timestamp.",
-    )
-    window_hours = WINDOW_OPTIONS[window_label]
-
-    if ref_date == max_ts.date():
+    if ref_date is None or ref_date == max_ts.date():
         ref_ts = max_ts
     else:
-        ref_ts = datetime(ref_date.year, ref_date.month, ref_date.day, 23, 59, 59, tzinfo=TUNIS_TZ)
+        ref_ts = datetime(
+            ref_date.year, ref_date.month, ref_date.day, 23, 59, 59, 999999, tzinfo=TUNIS_TZ
+        )
 
-    selected_ids = tuple(int(name_to_id[n]) for n in selected_names if n in name_to_id)
     return GlobalFilters(
-        district_ids=selected_ids,
-        district_names=tuple(selected_names),
+        district_ids=effective_ids,
+        district_names=tuple(effective_names),
         ref_ts=ref_ts.astimezone(UTC),
         window_hours=window_hours,
-        window_label=window_label,
+        window_label=window_label if window_label in WINDOW_OPTIONS else "Last 24 hours",
+        is_all_districts=is_all,
     )
 
 
-def extract_polygon_rings(geojson_obj: Any) -> list[list[list[float]]]:
-    """Extract outer [lon, lat] rings from a GeoJSON Polygon or MultiPolygon."""
-    if not isinstance(geojson_obj, dict):
-        return []
-    gtype = geojson_obj.get("type")
-    coords = geojson_obj.get("coordinates", [])
-    if gtype == "Polygon" and coords:
-        return [coords[0]]
-    if gtype == "MultiPolygon" and coords:
-        return [poly[0] for poly in coords if poly]
-    if gtype == "Feature" and isinstance(geojson_obj.get("geometry"), dict):
-        return extract_polygon_rings(geojson_obj["geometry"])
-    return []
-
-
 # ---------------------------------------------------------------------------
-# Catalog / Ops helpers (stable across canonical schema)
+# Overview Executive Strip Queries
 # ---------------------------------------------------------------------------
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+def get_sensor_network_status(
+    start_ts: datetime,
+    end_ts: datetime,
+    district_ids: tuple[int, ...],
+) -> pd.DataFrame:
+    """Compute time-weighted SLA uptime per sensor type for the Overview card."""
+    return query_df(
+        """
+        WITH intervals AS (
+            SELECT
+                st.code AS sensor_type_code,
+                st.label AS sensor_type_label,
+                h.status,
+                GREATEST(
+                    0.0,
+                    EXTRACT(
+                        EPOCH FROM (
+                            LEAST(COALESCE(h.ended_at, %s), COALESCE(s.retired_at, %s), %s)
+                            - GREATEST(h.started_at, s.installed_at, %s)
+                        )
+                    ) / 3600.0
+                ) AS overlap_hours
+            FROM smartcity.sensor s
+            JOIN smartcity.sensor_type st ON st.sensor_type_id = s.sensor_type_id
+            JOIN smartcity.sensor_status_history h ON h.sensor_id = s.sensor_id
+            WHERE s.district_id = ANY(%s)
+              AND h.started_at < %s
+              AND COALESCE(h.ended_at, 'infinity'::timestamptz) > %s
+              AND s.installed_at < %s
+              AND COALESCE(s.retired_at, 'infinity'::timestamptz) > %s
+        )
+        SELECT
+            sensor_type_code,
+            sensor_type_label,
+            ROUND(
+                (100.0 * SUM(overlap_hours) FILTER (WHERE status = 'active')
+                 / NULLIF(SUM(overlap_hours), 0))::numeric,
+                1
+            ) AS uptime_pct,
+            ROUND(SUM(overlap_hours)::numeric, 1) AS monitored_hours
+        FROM intervals
+        GROUP BY sensor_type_code, sensor_type_label
+        ORDER BY CASE sensor_type_code
+            WHEN 'air_quality' THEN 1
+            WHEN 'traffic' THEN 2
+            WHEN 'energy' THEN 3
+            WHEN 'waste' THEN 4
+            WHEN 'lighting' THEN 5
+            ELSE 9
+        END
+        """,
+        (
+            end_ts,
+            end_ts,
+            end_ts,
+            start_ts,
+            _district_filter_list(district_ids),
+            end_ts,
+            start_ts,
+            end_ts,
+            start_ts,
+        ),
+    )
+
+
+def get_recent_activity(
+    ref_ts: datetime,
+    district_ids: tuple[int, ...],
+    limit: int = 5,
+) -> pd.DataFrame:
+    """Return recent real events across air alerts, maintenance, and consultations (no PII)."""
+    d_ids = _district_filter_list(district_ids)
+    return query_df(
+        """
+        WITH alerts AS (
+            SELECT
+                ca.bucket AS event_ts,
+                CASE
+                    WHEN mt.crit_threshold IS NOT NULL AND ca.avg_value >= mt.crit_threshold
+                        THEN 'bad'
+                    ELSE 'warn'
+                END AS tone,
+                'Air threshold: ' || UPPER(mt.code) || ' '
+                    || ROUND(ca.avg_value::numeric, 1)::text || ' ' || mt.unit AS title,
+                d.name || ' (warn ' || mt.warn_threshold::text || ' ' || mt.unit || ')' AS detail,
+                'air' AS category
+            FROM smartcity.ca_air_quality_hourly ca
+            JOIN smartcity.sensor s ON s.sensor_id = ca.sensor_id
+            JOIN smartcity.sensor_type st ON st.sensor_type_id = s.sensor_type_id
+            JOIN smartcity.metric_type mt ON mt.metric_type_id = ca.metric_type_id
+            JOIN smartcity.district d ON d.district_id = s.district_id
+            WHERE st.code = 'air_quality'
+              AND s.district_id = ANY(%s)
+              AND ca.bucket <= %s
+              AND mt.warn_threshold IS NOT NULL
+              AND ca.avg_value >= mt.warn_threshold
+            ORDER BY ca.bucket DESC, ca.avg_value DESC
+            LIMIT 4
+        ),
+        maint AS (
+            SELECT
+                COALESCE(i.ended_at, i.started_at) AS event_ts,
+                'good' AS tone,
+                INITCAP(i.nature) || ' maintenance ' || REPLACE(i.status, '_', ' ') AS title,
+                d.name || ' · ' || st.label AS detail,
+                'maintenance' AS category
+            FROM smartcity.intervention i
+            JOIN smartcity.sensor s ON s.sensor_id = i.sensor_id
+            JOIN smartcity.sensor_type st ON st.sensor_type_id = s.sensor_type_id
+            JOIN smartcity.district d ON d.district_id = s.district_id
+            WHERE s.district_id = ANY(%s)
+              AND i.status = 'validated'
+              AND COALESCE(i.ended_at, i.started_at) <= %s
+            ORDER BY COALESCE(i.ended_at, i.started_at) DESC
+            LIMIT 4
+        ),
+        consult AS (
+            SELECT
+                MAX(cp.participated_at) AS event_ts,
+                'info' AS tone,
+                COUNT(*)::text || ' consultation responses logged' AS title,
+                co.title AS detail,
+                'citizen' AS category
+            FROM smartcity.consultation_participation cp
+            JOIN smartcity.consultation co ON co.consultation_id = cp.consultation_id
+            JOIN smartcity.v_citizen_public_profile p ON p.citizen_id = cp.citizen_id
+            WHERE p.data_consent = TRUE
+              AND (co.district_id IS NULL OR co.district_id = ANY(%s))
+              AND cp.participated_at <= %s
+            GROUP BY co.consultation_id, co.title
+            ORDER BY MAX(cp.participated_at) DESC
+            LIMIT 2
+        ),
+        fleet_evt AS (
+            SELECT
+                t.arrived_at AS event_ts,
+                'info' AS tone,
+                'Eco-trip completed: ' || v.license_plate AS title,
+                orig.name || ' → ' || dest.name AS detail,
+                'fleet' AS category
+            FROM smartcity.vehicle_trip t
+            JOIN smartcity.autonomous_vehicle v ON v.vehicle_id = t.vehicle_id
+            JOIN smartcity.urban_station orig ON orig.station_id = t.origin_station_id
+            JOIN smartcity.urban_station dest ON dest.station_id = t.destination_station_id
+            WHERE (orig.district_id = ANY(%s) OR dest.district_id = ANY(%s))
+              AND t.arrived_at <= %s
+            ORDER BY t.arrived_at DESC
+            LIMIT 2
+        ),
+        combined AS (
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY category ORDER BY event_ts DESC) AS rn
+            FROM (
+                SELECT * FROM alerts
+                UNION ALL SELECT * FROM maint
+                UNION ALL SELECT * FROM consult
+                UNION ALL SELECT * FROM fleet_evt
+            ) u
+        )
+        SELECT event_ts, tone, title, detail, category
+        FROM combined
+        ORDER BY rn, event_ts DESC
+        LIMIT %s
+        """,
+        (d_ids, ref_ts, d_ids, ref_ts, d_ids, ref_ts, d_ids, d_ids, ref_ts, int(limit)),
+    )
+
+
+def get_fleet_operations_preview(
+    district_ids: tuple[int, ...],
+    limit: int = 5,
+) -> pd.DataFrame:
+    """Return latest status and most recent corridor for autonomous vehicles."""
+    d_ids = _district_filter_list(district_ids)
+    return query_df(
+        """
+        WITH last_trip AS (
+            SELECT DISTINCT ON (t.vehicle_id)
+                t.vehicle_id,
+                orig.code || ' → ' || dest.code AS corridor_label,
+                orig.district_id AS orig_d,
+                dest.district_id AS dest_d,
+                t.departed_at
+            FROM smartcity.vehicle_trip t
+            JOIN smartcity.urban_station orig ON orig.station_id = t.origin_station_id
+            JOIN smartcity.urban_station dest ON dest.station_id = t.destination_station_id
+            ORDER BY t.vehicle_id, t.departed_at DESC
+        ),
+        ranked AS (
+            SELECT
+                v.license_plate,
+                v.status,
+                et.code AS energy_code,
+                COALESCE(lt.corridor_label, '—') AS route_label,
+                vp.energy_level_pct,
+                ROW_NUMBER() OVER (PARTITION BY v.status ORDER BY v.license_plate) AS rn
+            FROM smartcity.autonomous_vehicle v
+            JOIN smartcity.energy_type et ON et.energy_type_id = v.energy_type_id
+            LEFT JOIN last_trip lt ON lt.vehicle_id = v.vehicle_id
+            LEFT JOIN LATERAL (
+                SELECT energy_level_pct
+                FROM smartcity.vehicle_position p
+                WHERE p.vehicle_id = v.vehicle_id
+                ORDER BY p.ts DESC
+                LIMIT 1
+            ) vp ON TRUE
+            WHERE lt.vehicle_id IS NULL OR lt.orig_d = ANY(%s) OR lt.dest_d = ANY(%s)
+        )
+        SELECT license_plate, status, energy_code, route_label, energy_level_pct
+        FROM ranked
+        ORDER BY rn, CASE status
+            WHEN 'in_service' THEN 1
+            WHEN 'charging' THEN 2
+            WHEN 'maintenance' THEN 3
+            ELSE 4
+        END, license_plate
+        LIMIT %s
+        """,
+        (d_ids, d_ids, int(limit)),
+    )
+
+
+def get_environment_multi_series(
+    ref_ts: datetime,
+    hours: int,
+    district_ids: tuple[int, ...],
+) -> pd.DataFrame:
+    """Hourly mean series for EAQI, PM2.5, and NO2 across selected districts."""
+    return query_df(
+        """
+        SELECT
+            ca.bucket,
+            mt.code AS metric_code,
+            ROUND(AVG(ca.avg_value)::numeric, 2) AS avg_value
+        FROM smartcity.ca_air_quality_hourly ca
+        JOIN smartcity.sensor s ON s.sensor_id = ca.sensor_id
+        JOIN smartcity.sensor_type st ON st.sensor_type_id = s.sensor_type_id
+        JOIN smartcity.metric_type mt ON mt.metric_type_id = ca.metric_type_id
+        WHERE st.code = 'air_quality'
+          AND mt.code IN ('aqi', 'pm25', 'no2')
+          AND s.district_id = ANY(%s)
+          AND ca.bucket > (%s - make_interval(hours => GREATEST(%s, 1)))
+          AND ca.bucket <= %s
+        GROUP BY ca.bucket, mt.code
+        ORDER BY ca.bucket, mt.code
+        """,
+        (_district_filter_list(district_ids), ref_ts, int(hours), ref_ts),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Catalog / Ops helpers
+# ---------------------------------------------------------------------------
+
+
 def get_etl_runs() -> pd.DataFrame:
     return query_df(
         """
@@ -289,7 +539,6 @@ def get_etl_runs() -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_data_provenance_summary() -> pd.DataFrame:
     """Read live per-source provenance summary (zero PII)."""
     return query_df(
@@ -312,9 +561,23 @@ def get_data_provenance_summary() -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_etl_rejects(limit: int = 500) -> pd.DataFrame:
-    return query_df(
+def _redact_payload_json(raw: Any) -> str:
+    """Defensively redact citizen PII keys before displaying reject payloads in UI."""
+    try:
+        obj = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, json.JSONDecodeError):
+        return "[unparseable payload]"
+    if isinstance(obj, dict):
+        cleaned = {
+            k: ("[redacted]" if k.lower() in PII_PAYLOAD_KEYS else v) for k, v in obj.items()
+        }
+        return json.dumps(cleaned, ensure_ascii=False)
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def get_etl_rejects_safe(limit: int = 200) -> pd.DataFrame:
+    """Return quarantined rejects with citizen PII fields redacted in the UI."""
+    df = query_df(
         """
         SELECT
             reject_id,
@@ -326,14 +589,18 @@ def get_etl_rejects(limit: int = 500) -> pd.DataFrame:
             raw_payload::text AS raw_payload,
             created_at
         FROM ops.etl_reject
+        WHERE source_file NOT ILIKE '%%citizen%%'
         ORDER BY created_at DESC, reject_id DESC
         LIMIT %s
         """,
         (int(limit),),
     )
+    if not df.empty and "raw_payload" in df.columns:
+        df = df.copy()
+        df["raw_payload"] = df["raw_payload"].apply(_redact_payload_json)
+    return df
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_etl_reject_summary() -> pd.DataFrame:
     return query_df(
         """
@@ -348,7 +615,6 @@ def get_etl_reject_summary() -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_periodic_reports() -> pd.DataFrame:
     return query_df(
         """
@@ -367,9 +633,8 @@ def get_periodic_reports() -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=120, show_spinner=False)
 def get_sql_view_definitions() -> pd.DataFrame:
-    """Inspect live pg_views definitions for smartcity Q1-Q5, I1-I6, and helper views."""
+    """Inspect live pg_views / pg_matviews / pg_proc definitions."""
     return query_df(
         """
         SELECT
@@ -403,9 +668,8 @@ def get_sql_view_definitions() -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=120, show_spinner=False)
 def get_accessible_relations() -> pd.DataFrame:
-    """Audit live privileges for current_user to prove RBAC/INPDP isolation."""
+    """Audit live privileges for current_user across smartcity and ops schemas."""
     return query_df(
         """
         SELECT
@@ -432,20 +696,10 @@ def get_accessible_relations() -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Helpers for district filtering
-# ---------------------------------------------------------------------------
-
-
-def _district_filter_list(district_ids: tuple[int, ...]) -> list[int]:
-    return [int(d) for d in district_ids] if district_ids else [-1]
-
-
-# ---------------------------------------------------------------------------
 # Q1: Air Quality & Spatial Pollution
 # ---------------------------------------------------------------------------
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_q1_polluted_zones(ref_ts: datetime, hours: int = 24) -> pd.DataFrame:
     return query_df(
         "SELECT * FROM smartcity.fn_q1_polluted_zones(%s, %s)",
@@ -453,7 +707,6 @@ def get_q1_polluted_zones(ref_ts: datetime, hours: int = 24) -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_air_sensor_window_stats(
     ref_ts: datetime,
     hours: int,
@@ -486,7 +739,7 @@ def get_air_sensor_window_stats(
             COUNT(*) FILTER (
                 WHERE mt.crit_threshold IS NOT NULL AND ca.avg_value >= mt.crit_threshold
             )::bigint AS crit_hours,
-            COALESCE(sh.status, 'active') AS current_status
+            COALESCE(sh.status, 'retired') AS current_status
         FROM smartcity.ca_air_quality_hourly ca
         JOIN smartcity.sensor s ON s.sensor_id = ca.sensor_id
         JOIN smartcity.sensor_type st ON st.sensor_type_id = s.sensor_type_id
@@ -497,7 +750,7 @@ def get_air_sensor_window_stats(
         WHERE st.code = 'air_quality'
           AND mt.code = %s
           AND s.district_id = ANY(%s)
-          AND ca.bucket >= (%s - make_interval(hours => GREATEST(%s, 1)))
+          AND ca.bucket > (%s - make_interval(hours => GREATEST(%s, 1)))
           AND ca.bucket <= %s
         GROUP BY
             s.sensor_id, s.district_id, d.code, d.name, d.is_metro_extension,
@@ -509,7 +762,6 @@ def get_air_sensor_window_stats(
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_air_quality_hourly_series(
     ref_ts: datetime,
     hours: int,
@@ -536,7 +788,7 @@ def get_air_quality_hourly_series(
         WHERE st.code = 'air_quality'
           AND mt.code = %s
           AND s.district_id = ANY(%s)
-          AND ca.bucket >= (%s - make_interval(hours => GREATEST(%s, 1)))
+          AND ca.bucket > (%s - make_interval(hours => GREATEST(%s, 1)))
           AND ca.bucket <= %s
         GROUP BY
             ca.bucket, d.name, d.district_id, mt.code, mt.unit,
@@ -547,7 +799,6 @@ def get_air_quality_hourly_series(
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_air_exceedance_summary(
     ref_ts: datetime,
     hours: int,
@@ -576,7 +827,7 @@ def get_air_exceedance_summary(
         JOIN smartcity.district d ON d.district_id = s.district_id
         WHERE st.code = 'air_quality'
           AND s.district_id = ANY(%s)
-          AND ca.bucket >= (%s - make_interval(hours => GREATEST(%s, 1)))
+          AND ca.bucket > (%s - make_interval(hours => GREATEST(%s, 1)))
           AND ca.bucket <= %s
         GROUP BY d.name, mt.code, mt.label, mt.unit, mt.warn_threshold, mt.crit_threshold
         ORDER BY crit_hours DESC, warn_hours DESC, d.name, mt.code
@@ -585,7 +836,6 @@ def get_air_exceedance_summary(
     )
 
 
-@st.cache_data(ttl=120, show_spinner=False)
 def get_air_metric_catalog() -> pd.DataFrame:
     return query_df(
         """
@@ -611,7 +861,6 @@ def get_air_metric_catalog() -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_q2_sensor_availability(start_ts: datetime, end_ts: datetime) -> pd.DataFrame:
     return query_df(
         "SELECT * FROM smartcity.fn_q2_sensor_availability(%s, %s)",
@@ -619,7 +868,6 @@ def get_q2_sensor_availability(start_ts: datetime, end_ts: datetime) -> pd.DataF
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_sensors_current(district_ids: tuple[int, ...]) -> pd.DataFrame:
     return query_df(
         """
@@ -636,7 +884,7 @@ def get_sensors_current(district_ids: tuple[int, ...]) -> pd.DataFrame:
             longitude,
             installed_at,
             retired_at,
-            current_status,
+            COALESCE(current_status, 'retired') AS current_status,
             status_started_at,
             status_reason
         FROM smartcity.v_sensor_current_status
@@ -647,12 +895,11 @@ def get_sensors_current(district_ids: tuple[int, ...]) -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_sensor_status_history(
     start_ts: datetime,
     end_ts: datetime,
     district_ids: tuple[int, ...],
-    limit: int = 400,
+    limit: int = 250,
 ) -> pd.DataFrame:
     return query_df(
         """
@@ -705,7 +952,6 @@ def get_sensor_status_history(
 # ---------------------------------------------------------------------------
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_q4_predictive_summary(ref_ts: datetime) -> pd.DataFrame:
     return query_df(
         "SELECT * FROM smartcity.fn_q4_predictive_interventions(%s)",
@@ -713,15 +959,64 @@ def get_q4_predictive_summary(ref_ts: datetime) -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_q4_predictive_monthly() -> pd.DataFrame:
+def get_q4_predictive_breakdown(
+    ref_ts: datetime,
+    district_ids: tuple[int, ...],
+) -> pd.DataFrame:
+    """Break down predictive interventions by status for the Africa/Tunis month."""
     return query_df(
-        "SELECT * FROM smartcity.v_q4_predictive_interventions_monthly ORDER BY month_start_tunis"
+        """
+        WITH bounds AS (
+            SELECT
+                date_trunc('month', %s AT TIME ZONE 'Africa/Tunis') AS m_start,
+                date_trunc('month', %s AT TIME ZONE 'Africa/Tunis') + INTERVAL '1 month' AS m_end
+        )
+        SELECT
+            ve.status,
+            COUNT(*)::integer AS ops_count,
+            ROUND(SUM(ve.cost_tnd)::numeric, 2) AS actual_cost_tnd,
+            ROUND(SUM(ve.curative_ref_cost_tnd)::numeric, 2) AS ref_cost_tnd,
+            ROUND(SUM(ve.savings_tnd)::numeric, 2) AS savings_tnd,
+            ROUND(SUM(ve.co2_saved_kg)::numeric, 2) AS co2_saved_kg
+        FROM bounds b
+        JOIN smartcity.v_intervention_enriched ve
+          ON ve.nature = 'predictive'
+         AND ve.status <> 'cancelled'
+         AND ve.district_id = ANY(%s)
+         AND ve.started_at >= (b.m_start AT TIME ZONE 'Africa/Tunis')
+         AND ve.started_at <  (b.m_end   AT TIME ZONE 'Africa/Tunis')
+        GROUP BY ve.status
+        ORDER BY ops_count DESC, ve.status
+        """,
+        (ref_ts, ref_ts, _district_filter_list(district_ids)),
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_interventions_enriched(district_ids: tuple[int, ...]) -> pd.DataFrame:
+def get_q4_predictive_monthly(district_ids: tuple[int, ...]) -> pd.DataFrame:
+    return query_df(
+        """
+        SELECT
+            date_trunc('month', started_at_tunis) AS month_start_tunis,
+            COUNT(*)::bigint AS predictive_count,
+            COUNT(*) FILTER (WHERE status = 'validated')::bigint AS validated_count,
+            ROUND(SUM(cost_tnd)::numeric, 2) AS total_actual_cost_tnd,
+            ROUND(SUM(curative_ref_cost_tnd)::numeric, 2) AS total_curative_ref_cost_tnd,
+            ROUND(SUM(savings_tnd)::numeric, 2) AS total_savings_tnd,
+            ROUND(SUM(co2_saved_kg)::numeric, 3) AS total_co2_saved_kg,
+            ROUND((100.0 * SUM(savings_tnd) / NULLIF(SUM(curative_ref_cost_tnd), 0))::numeric, 2)
+                AS avg_savings_pct
+        FROM smartcity.v_intervention_enriched
+        WHERE nature = 'predictive'
+          AND status <> 'cancelled'
+          AND district_id = ANY(%s)
+        GROUP BY date_trunc('month', started_at_tunis)
+        ORDER BY month_start_tunis
+        """,
+        (_district_filter_list(district_ids),),
+    )
+
+
+def get_interventions_enriched(district_ids: tuple[int, ...], limit: int = 150) -> pd.DataFrame:
     return query_df(
         """
         SELECT
@@ -754,27 +1049,25 @@ def get_interventions_enriched(district_ids: tuple[int, ...]) -> pd.DataFrame:
         FROM smartcity.v_intervention_enriched
         WHERE district_id = ANY(%s)
         ORDER BY started_at DESC
+        LIMIT %s
         """,
-        (_district_filter_list(district_ids),),
+        (_district_filter_list(district_ids), int(limit)),
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_i2_maintenance_mtbf_roi() -> pd.DataFrame:
     return query_df("SELECT * FROM smartcity.v_i2_maintenance_mtbf_roi")
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_i3_ai_validation_audit() -> pd.DataFrame:
     return query_df("SELECT * FROM smartcity.v_i3_ai_validation_audit")
 
 
 # ---------------------------------------------------------------------------
-# Q3: Citizens, Mobility & Consultations (STRICTLY NO PII)
+# Q3: Citizens, Mobility & Consultations (STRICTLY PSEUDONYMIZED + CONSENTED)
 # ---------------------------------------------------------------------------
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_q3_top_eco_citizens(district_ids: tuple[int, ...]) -> pd.DataFrame:
     """Strictly pseudonymized leaderboard (analytic_pseudonym ONLY)."""
     return query_df(
@@ -801,7 +1094,6 @@ def get_q3_top_eco_citizens(district_ids: tuple[int, ...]) -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_citizen_consent_summary(district_ids: tuple[int, ...]) -> pd.DataFrame:
     """Aggregated consent stats from pseudonymized v_citizen_public_profile."""
     return query_df(
@@ -820,9 +1112,8 @@ def get_citizen_consent_summary(district_ids: tuple[int, ...]) -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_mobility_preferences_agg() -> pd.DataFrame:
-    """Aggregate mobility preferences without touching citizen table."""
+def get_mobility_preferences_agg(district_ids: tuple[int, ...]) -> pd.DataFrame:
+    """Aggregate mobility preferences for consented citizens only."""
     return query_df(
         """
         SELECT
@@ -834,16 +1125,51 @@ def get_mobility_preferences_agg() -> pd.DataFrame:
             ROUND(AVG(cmp.weekly_frequency)::numeric, 2) AS avg_weekly_freq,
             SUM(cmp.weekly_frequency)::bigint AS total_weekly_trips
         FROM smartcity.citizen_mobility_preference cmp
+        JOIN smartcity.v_citizen_public_profile p ON p.citizen_id = cmp.citizen_id
         JOIN smartcity.mobility_type mt ON mt.mobility_type_id = cmp.mobility_type_id
+        WHERE p.data_consent = TRUE
+          AND p.district_id = ANY(%s)
         GROUP BY mt.code, mt.label, mt.is_low_carbon
         ORDER BY preference_count DESC, mt.label
-        """
+        """,
+        (_district_filter_list(district_ids),),
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_consultation_participation_agg(district_ids: tuple[int, ...]) -> pd.DataFrame:
-    """Aggregated consultation participation (no PII or free-text opinion dumps)."""
+def get_consultation_participation_agg(
+    district_ids: tuple[int, ...],
+    start_ts: datetime | None = None,
+    end_ts: datetime | None = None,
+) -> pd.DataFrame:
+    """Aggregated consultation participation for consented citizens only."""
+    d_ids = _district_filter_list(district_ids)
+    if start_ts is not None and end_ts is not None:
+        return query_df(
+            """
+            SELECT
+                co.consultation_id::text AS consultation_id,
+                co.title,
+                co.theme,
+                COALESCE(d.name, 'City-wide') AS district_name,
+                cp.channel,
+                DATE_TRUNC('week', cp.participated_at AT TIME ZONE 'Africa/Tunis')::date
+                    AS week_start,
+                COUNT(cp.participation_id)::integer AS participation_count
+            FROM smartcity.consultation_participation cp
+            JOIN smartcity.v_citizen_public_profile p ON p.citizen_id = cp.citizen_id
+            JOIN smartcity.consultation co ON co.consultation_id = cp.consultation_id
+            LEFT JOIN smartcity.district d ON d.district_id = co.district_id
+            WHERE p.data_consent = TRUE
+              AND p.district_id = ANY(%s)
+              AND cp.participated_at >= %s
+              AND cp.participated_at <= %s
+            GROUP BY
+                co.consultation_id, co.title, co.theme, d.name, cp.channel,
+                DATE_TRUNC('week', cp.participated_at AT TIME ZONE 'Africa/Tunis')::date
+            ORDER BY week_start, co.title
+            """,
+            (d_ids, start_ts, end_ts),
+        )
     return query_df(
         """
         SELECT
@@ -851,46 +1177,42 @@ def get_consultation_participation_agg(district_ids: tuple[int, ...]) -> pd.Data
             co.title,
             co.theme,
             COALESCE(d.name, 'City-wide') AS district_name,
-            co.opens_at,
-            co.closes_at,
-            co.engagement_points,
-            co.estimated_co2_impact_kg,
             cp.channel,
             DATE_TRUNC('week', cp.participated_at AT TIME ZONE 'Africa/Tunis')::date AS week_start,
             COUNT(cp.participation_id)::integer AS participation_count
-        FROM smartcity.consultation co
+        FROM smartcity.consultation_participation cp
+        JOIN smartcity.v_citizen_public_profile p ON p.citizen_id = cp.citizen_id
+        JOIN smartcity.consultation co ON co.consultation_id = cp.consultation_id
         LEFT JOIN smartcity.district d ON d.district_id = co.district_id
-        LEFT JOIN smartcity.consultation_participation cp ON cp.consultation_id = co.consultation_id
-        WHERE co.district_id IS NULL OR co.district_id = ANY(%s)
+        WHERE p.data_consent = TRUE
+          AND p.district_id = ANY(%s)
         GROUP BY
-            co.consultation_id, co.title, co.theme, d.name, co.opens_at, co.closes_at,
-            co.engagement_points, co.estimated_co2_impact_kg, cp.channel,
+            co.consultation_id, co.title, co.theme, d.name, cp.channel,
             DATE_TRUNC('week', cp.participated_at AT TIME ZONE 'Africa/Tunis')::date
-        ORDER BY week_start NULLS LAST, co.title
+        ORDER BY week_start, co.title
         """,
-        (_district_filter_list(district_ids),),
+        (d_ids,),
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_eco_actions_breakdown() -> pd.DataFrame:
-    """Aggregate citizen eco-action CO2 savings by action_type and validation_source."""
+def get_eco_actions_breakdown(district_ids: tuple[int, ...]) -> pd.DataFrame:
+    """Aggregate citizen eco-action CO2 savings for consented citizens only."""
     return query_df(
         """
         SELECT
-            action_type,
-            validation_source,
-            DATE_TRUNC('month', performed_at AT TIME ZONE 'Africa/Tunis')::date AS month_start,
+            ea.action_type,
+            ea.validation_source,
             COUNT(*)::integer AS action_count,
-            ROUND(SUM(co2_saved_kg)::numeric, 2) AS total_co2_saved_kg,
-            SUM(awarded_points)::bigint AS total_points
-        FROM smartcity.citizen_eco_action
-        GROUP BY
-            action_type,
-            validation_source,
-            DATE_TRUNC('month', performed_at AT TIME ZONE 'Africa/Tunis')::date
-        ORDER BY month_start, total_co2_saved_kg DESC
-        """
+            ROUND(SUM(ea.co2_saved_kg)::numeric, 2) AS total_co2_saved_kg,
+            SUM(ea.awarded_points)::bigint AS total_points
+        FROM smartcity.citizen_eco_action ea
+        JOIN smartcity.v_citizen_public_profile p ON p.citizen_id = ea.citizen_id
+        WHERE p.data_consent = TRUE
+          AND p.district_id = ANY(%s)
+        GROUP BY ea.action_type, ea.validation_source
+        ORDER BY total_co2_saved_kg DESC
+        """,
+        (_district_filter_list(district_ids),),
     )
 
 
@@ -899,7 +1221,6 @@ def get_eco_actions_breakdown() -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_latest_vehicle_positions() -> pd.DataFrame:
     """Latest telemetry ping per autonomous vehicle."""
     return query_df(
@@ -929,18 +1250,25 @@ def get_latest_vehicle_positions() -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=120, show_spinner=False)
-def get_urban_stations() -> pd.DataFrame:
+def get_urban_stations(district_ids: tuple[int, ...] | None = None) -> pd.DataFrame:
+    if district_ids:
+        return query_df(
+            """
+            SELECT
+                us.station_id, us.code, us.name, us.district_id,
+                d.name AS district_name, us.latitude, us.longitude
+            FROM smartcity.urban_station us
+            JOIN smartcity.district d ON d.district_id = us.district_id
+            WHERE us.district_id = ANY(%s)
+            ORDER BY d.name, us.name
+            """,
+            (_district_filter_list(district_ids),),
+        )
     return query_df(
         """
         SELECT
-            us.station_id,
-            us.code,
-            us.name,
-            us.district_id,
-            d.name AS district_name,
-            us.latitude,
-            us.longitude
+            us.station_id, us.code, us.name, us.district_id,
+            d.name AS district_name, us.latitude, us.longitude
         FROM smartcity.urban_station us
         JOIN smartcity.district d ON d.district_id = us.district_id
         ORDER BY d.name, us.name
@@ -948,18 +1276,67 @@ def get_urban_stations() -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_q5_top_trips(limit: int = 100, order_by: str = "total") -> pd.DataFrame:
-    order_clause = (
-        "rank_efficiency_g_km, co2_saved_kg DESC"
-        if order_by == "efficiency"
-        else "rank_total_co2, departed_at DESC"
-    )
+def get_fleet_kpis(
+    district_ids: tuple[int, ...] | None = None,
+    start_ts: datetime | None = None,
+    end_ts: datetime | None = None,
+) -> pd.DataFrame:
+    """Compute trip KPIs with distance-weighted CO2 savings efficiency."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if district_ids:
+        d_ids = _district_filter_list(district_ids)
+        clauses.append("(origin_district_id = ANY(%s) OR destination_district_id = ANY(%s))")
+        params.extend([d_ids, d_ids])
+    if start_ts is not None and end_ts is not None:
+        clauses.append("departed_at >= %s AND departed_at <= %s")
+        params.extend([start_ts, end_ts])
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     return query_df(
         f"""
         SELECT
-            rank_total_co2,
-            rank_efficiency_g_km,
+            COUNT(*)::integer AS total_trips,
+            ROUND(COALESCE(SUM(distance_km), 0)::numeric, 1) AS total_distance_km,
+            ROUND(COALESCE(SUM(co2_saved_kg), 0)::numeric, 2) AS total_co2_saved_kg,
+            ROUND(
+                (COALESCE(SUM(co2_saved_kg), 0) * 1000.0
+                 / NULLIF(SUM(distance_km), 0))::numeric,
+                1
+            ) AS weighted_co2_saved_g_km,
+            COALESCE(SUM(total_passengers), 0)::bigint AS total_passengers
+        FROM smartcity.v_vehicle_trip_enriched
+        {where_sql}
+        """,
+        tuple(params),
+    )
+
+
+def get_q5_top_trips(
+    limit: int = 50,
+    order_by: str = "total",
+    district_ids: tuple[int, ...] | None = None,
+    start_ts: datetime | None = None,
+    end_ts: datetime | None = None,
+) -> pd.DataFrame:
+    order_clause = (
+        "co2_saved_g_per_km DESC, co2_saved_kg DESC"
+        if order_by == "efficiency"
+        else "co2_saved_kg DESC, departed_at DESC"
+    )
+    clauses: list[str] = []
+    params: list[Any] = []
+    if district_ids:
+        d_ids = _district_filter_list(district_ids)
+        clauses.append("(origin_district_id = ANY(%s) OR destination_district_id = ANY(%s))")
+        params.extend([d_ids, d_ids])
+    if start_ts is not None and end_ts is not None:
+        clauses.append("departed_at >= %s AND departed_at <= %s")
+        params.extend([start_ts, end_ts])
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(int(limit))
+    return query_df(
+        f"""
+        SELECT
             license_plate,
             vehicle_type_label,
             energy_type_label,
@@ -974,24 +1351,41 @@ def get_q5_top_trips(limit: int = 100, order_by: str = "total") -> pd.DataFrame:
             distance_km,
             energy_consumed_kwh,
             total_passengers,
-            emission_factor_year,
             vehicle_g_co2_per_km,
             baseline_g_co2_per_km,
-            actual_co2_kg,
-            baseline_co2_kg,
             co2_saved_kg,
             co2_saved_g_per_km,
             co2_saved_per_passenger_kg
-        FROM smartcity.v_q5_top_co2_trips
+        FROM smartcity.v_vehicle_trip_enriched
+        {where_sql}
         ORDER BY {order_clause}
         LIMIT %s
         """,
-        (int(limit),),
+        tuple(params),
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_q5_corridors_with_coords() -> pd.DataFrame:
+def get_q5_corridors_with_coords(
+    district_ids: tuple[int, ...] | None = None,
+) -> pd.DataFrame:
+    if district_ids:
+        d_ids = _district_filter_list(district_ids)
+        return query_df(
+            """
+            SELECT
+                c.*,
+                orig.latitude AS orig_lat,
+                orig.longitude AS orig_lon,
+                dest.latitude AS dest_lat,
+                dest.longitude AS dest_lon
+            FROM smartcity.v_q5_top_co2_corridors c
+            JOIN smartcity.urban_station orig ON orig.station_id = c.origin_station_id
+            JOIN smartcity.urban_station dest ON dest.station_id = c.destination_station_id
+            WHERE c.origin_district_id = ANY(%s) OR c.destination_district_id = ANY(%s)
+            ORDER BY c.corridor_rank, c.corridor_code
+            """,
+            (d_ids, d_ids),
+        )
     return query_df(
         """
         SELECT
@@ -1008,7 +1402,6 @@ def get_q5_corridors_with_coords() -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_fleet_daily_co2_trend(
     ref_ts: datetime, hours: int, district_ids: tuple[int, ...]
 ) -> pd.DataFrame:
@@ -1022,7 +1415,7 @@ def get_fleet_daily_co2_trend(
             ROUND(SUM(co2_saved_kg)::numeric, 2) AS co2_saved_kg
         FROM smartcity.v_vehicle_trip_enriched
         WHERE (origin_district_id = ANY(%s) OR destination_district_id = ANY(%s))
-          AND departed_at >= (%s - make_interval(hours => GREATEST(%s, 24)))
+          AND departed_at > (%s - make_interval(hours => GREATEST(%s, 24)))
           AND departed_at <= %s
         GROUP BY DATE_TRUNC('day', departed_at AT TIME ZONE 'Africa/Tunis')::date
         ORDER BY trip_date
@@ -1037,22 +1430,6 @@ def get_fleet_daily_co2_trend(
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_fleet_kpis() -> pd.DataFrame:
-    return query_df(
-        """
-        SELECT
-            COUNT(*)::integer AS total_trips,
-            ROUND(SUM(distance_km)::numeric, 1) AS total_distance_km,
-            ROUND(SUM(co2_saved_kg)::numeric, 2) AS total_co2_saved_kg,
-            ROUND(AVG(co2_saved_g_per_km)::numeric, 2) AS avg_co2_saved_g_km,
-            SUM(total_passengers)::bigint AS total_passengers
-        FROM smartcity.v_vehicle_trip_enriched
-        """
-    )
-
-
-@st.cache_data(ttl=120, show_spinner=False)
 def get_emission_factors() -> pd.DataFrame:
     return query_df(
         """
@@ -1070,8 +1447,20 @@ def get_emission_factors() -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_i5_corridor_prioritization() -> pd.DataFrame:
+def get_i5_corridor_prioritization(
+    district_names: tuple[str, ...] | None = None,
+) -> pd.DataFrame:
+    if district_names:
+        names = list(district_names)
+        return query_df(
+            """
+            SELECT *
+            FROM smartcity.v_i5_corridor_prioritization
+            WHERE origin_district_name = ANY(%s) OR destination_district_name = ANY(%s)
+            ORDER BY priority_rank, corridor_code
+            """,
+            (names, names),
+        )
     return query_df(
         "SELECT * FROM smartcity.v_i5_corridor_prioritization ORDER BY priority_rank, corridor_code"
     )
@@ -1082,7 +1471,6 @@ def get_i5_corridor_prioritization() -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_i1_traffic_pollution_lag(district_ids: tuple[int, ...]) -> pd.DataFrame:
     return query_df(
         """
@@ -1095,8 +1483,37 @@ def get_i1_traffic_pollution_lag(district_ids: tuple[int, ...]) -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_i4_sensor_anomalies(district_ids: tuple[int, ...], limit: int = 500) -> pd.DataFrame:
+def get_i4_sensor_anomalies(
+    district_ids: tuple[int, ...],
+    anomaly_types: tuple[str, ...] | None = None,
+    limit: int = 400,
+) -> pd.DataFrame:
+    d_ids = _district_filter_list(district_ids)
+    if anomaly_types:
+        return query_df(
+            """
+            SELECT
+                bucket,
+                sensor_id::text AS sensor_id,
+                sensor_type_code,
+                metric_code,
+                unit,
+                district_id,
+                district_name,
+                value,
+                rolling_mean,
+                rolling_stddev,
+                z_score,
+                rolling_samples,
+                anomaly_type
+            FROM smartcity.v_i4_sensor_anomalies
+            WHERE district_id = ANY(%s)
+              AND anomaly_type = ANY(%s)
+            ORDER BY bucket DESC, ABS(COALESCE(z_score, 0)) DESC
+            LIMIT %s
+            """,
+            (d_ids, list(anomaly_types), int(limit)),
+        )
     return query_df(
         """
         SELECT
@@ -1118,11 +1535,10 @@ def get_i4_sensor_anomalies(district_ids: tuple[int, ...], limit: int = 500) -> 
         ORDER BY bucket DESC, ABS(COALESCE(z_score, 0)) DESC
         LIMIT %s
         """,
-        (_district_filter_list(district_ids), int(limit)),
+        (d_ids, int(limit)),
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_i4_anomaly_counts(district_ids: tuple[int, ...]) -> pd.DataFrame:
     return query_df(
         """
@@ -1140,7 +1556,6 @@ def get_i4_anomaly_counts(district_ids: tuple[int, ...]) -> pd.DataFrame:
     )
 
 
-@st.cache_data(ttl=60, show_spinner=False)
 def get_i6_sustainability_index(district_ids: tuple[int, ...]) -> pd.DataFrame:
     return query_df(
         """
